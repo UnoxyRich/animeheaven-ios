@@ -22,10 +22,30 @@ public struct SkipSegment: Codable, Sendable, Hashable {
 public struct EpisodeSkipTimes: Codable, Sendable, Hashable {
     public let op: SkipSegment?
     public let ed: SkipSegment?
+    public let failedTransiently: Bool
 
-    public init(op: SkipSegment? = nil, ed: SkipSegment? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case op
+        case ed
+    }
+
+    public init(op: SkipSegment? = nil, ed: SkipSegment? = nil, failedTransiently: Bool = false) {
         self.op = op
         self.ed = ed
+        self.failedTransiently = failedTransiently
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.op = try container.decodeIfPresent(SkipSegment.self, forKey: .op)
+        self.ed = try container.decodeIfPresent(SkipSegment.self, forKey: .ed)
+        self.failedTransiently = false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(op, forKey: .op)
+        try container.encodeIfPresent(ed, forKey: .ed)
     }
 }
 
@@ -133,12 +153,19 @@ public actor SkipTimesClient {
             self.session = session
         } else {
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 4.5
-            config.timeoutIntervalForResource = 6.0
+            config.waitsForConnectivity = true
+            config.allowsExpensiveNetworkAccess = true
+            config.allowsConstrainedNetworkAccess = true
+            config.timeoutIntervalForRequest = 6.0
+            config.timeoutIntervalForResource = 10.0
             self.session = URLSession(configuration: config)
         }
         self.database = database
         self.artworkResolver = artworkResolver
+    }
+
+    public func flushConnections() {
+        session.flush {}
     }
 
     public func fetchSkipTimes(animeTitle: String, episodeNumber: Int) async -> EpisodeSkipTimes {
@@ -161,8 +188,9 @@ public actor SkipTimesClient {
             return parsed
         }
 
-        guard let malId = await resolveMalId(rawTitle: trimmed, normalized: normalized) else {
-            return EpisodeSkipTimes()
+        let malResult = await resolveMalId(rawTitle: trimmed, normalized: normalized)
+        guard let malId = malResult.id else {
+            return EpisodeSkipTimes(failedTransiently: malResult.failedTransiently)
         }
 
         guard let url = URL(
@@ -175,7 +203,9 @@ public actor SkipTimesClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         guard let (data, response) = try? await session.data(for: request),
-              !Task.isCancelled, let http = response as? HTTPURLResponse else { return EpisodeSkipTimes() }
+              !Task.isCancelled, let http = response as? HTTPURLResponse else {
+            return EpisodeSkipTimes(failedTransiently: !Task.isCancelled)
+        }
         let payload: String
         if http.statusCode == 404 {
             payload = #"{"found":false,"results":[]}"#
@@ -184,7 +214,7 @@ public actor SkipTimesClient {
                   json["found"] is Bool, let body = String(data: data, encoding: .utf8) {
             payload = body
         } else {
-            return EpisodeSkipTimes()
+            return EpisodeSkipTimes(failedTransiently: http.statusCode == 429 || http.statusCode >= 500)
         }
         let parsed = SkipTimesParser.parseAniSkipResponse(payload)
         skipCache.set(cacheKey, value: parsed)
@@ -199,14 +229,22 @@ public actor SkipTimesClient {
         skipCache.clear()
     }
 
-    private func resolveMalId(rawTitle: String, normalized: String) async -> Int? {
-        if let artworkResolver { return await artworkResolver.resolveMalId(title: rawTitle) }
+    private func resolveMalId(rawTitle: String, normalized: String) async -> (id: Int?, failedTransiently: Bool) {
+        if let artworkResolver {
+            if let resolved = await artworkResolver.resolveMalId(title: rawTitle) {
+                return (resolved, false)
+            }
+            // Distinguish cached artwork without malId vs transient network failure
+            let cached = await artworkResolver.cached(ArtworkLookupRequest(animeId: "", title: rawTitle))
+            return (nil, cached == nil)
+        }
         if let mem = malIdCache.get(normalized) {
-            return mem > 0 ? mem : nil
+            return (mem > 0 ? mem : nil, false)
         }
         if let existing = inFlightMalLookups[normalized] {
             let result = await existing.value
-            return result.flatMap { $0 > 0 ? $0 : nil }
+            guard let result else { return (nil, true) }
+            return (result > 0 ? result : nil, false)
         }
 
         let task = Task<Int?, Never> {
@@ -249,9 +287,9 @@ public actor SkipTimesClient {
         inFlightMalLookups.removeValue(forKey: normalized)
         if let result {
             malIdCache.set(normalized, value: result)
-            return result > 0 ? result : nil
+            return (result > 0 ? result : nil, false)
         }
-        return nil
+        return (nil, true)
     }
 
     static func cacheableMalId(status: Int, data: Data) -> Int? {

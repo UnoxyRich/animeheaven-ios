@@ -14,7 +14,8 @@ struct SearchView: View {
     init(container: AppContainer, onOpenAnime: @escaping (String) -> Void) {
         _modelStorage = StateObject(wrappedValue: ViewModelStorage(SearchViewModel(
             gateway: RepositorySearchGateway(repository: container.repository),
-            preloader: container.preloader
+            preloader: container.preloader,
+            networkPolicy: container.networkPolicy
         )))
         self.imageCache = container.imageCacheManager
         self.onOpenAnime = onOpenAnime
@@ -61,11 +62,40 @@ struct SearchView: View {
 
                 matchedCandidateBar
 
+                if let err = viewModel.errorMessage,
+                   (viewModel.isFullSearchMode ? !viewModel.fullResults.isEmpty : !viewModel.fastResults.isEmpty) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(palette.crimson)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Retry") {
+                            viewModel.retryLastSearch()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.crimson)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                }
+
                 contentBody
             }
         }
         .navigationTitle("Search")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            viewModel.startObservingNetwork()
+        }
+        .onDisappear {
+            viewModel.stopObservingNetwork()
+        }
         .task {
             await viewModel.loadRecentSearches()
             searchFocused = true
@@ -125,11 +155,12 @@ struct SearchView: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        if viewModel.isLoading {
+        let hasExistingResults = viewModel.isFullSearchMode ? !viewModel.fullResults.isEmpty : !viewModel.fastResults.isEmpty
+        if viewModel.isLoading && !hasExistingResults {
             AhLoadingView()
-        } else if let err = viewModel.errorMessage {
+        } else if let err = viewModel.errorMessage, !hasExistingResults {
             AhErrorView(message: err) {
-                viewModel.submitFullSearch()
+                viewModel.retryLastSearch()
             }
         } else if viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ScrollView {

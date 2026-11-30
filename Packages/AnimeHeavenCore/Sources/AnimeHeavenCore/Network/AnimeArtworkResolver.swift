@@ -40,9 +40,16 @@ public actor AnimeArtworkResolver {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpShouldSetCookies = false
+        config.waitsForConnectivity = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 9
+        config.timeoutIntervalForResource = 12
         self.session = session ?? URLSession(configuration: config)
+    }
+
+    public func flushConnections() {
+        session.flush {}
     }
 
     private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }

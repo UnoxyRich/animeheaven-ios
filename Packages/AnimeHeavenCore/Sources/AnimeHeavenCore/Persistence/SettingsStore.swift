@@ -11,6 +11,8 @@ public struct AppSettings: Sendable, Equatable {
     public var autoLandscapePlayer: Bool
     public var preloadMode: PreloadMode
     public var multilingualSearchEnabled: Bool
+    public var videoCacheLimit: VideoCacheLimit
+    public var allowLargeCellularBuffer: Bool
 
     public init(
         themeId: AhThemeId = .dark,
@@ -21,7 +23,9 @@ public struct AppSettings: Sendable, Equatable {
         doubleTapSeekSeconds: Int = 10,
         autoLandscapePlayer: Bool = true,
         preloadMode: PreloadMode = .aggressive,
-        multilingualSearchEnabled: Bool = true
+        multilingualSearchEnabled: Bool = true,
+        videoCacheLimit: VideoCacheLimit = .auto,
+        allowLargeCellularBuffer: Bool = false
     ) {
         self.themeId = themeId
         self.defaultViewMode = defaultViewMode
@@ -32,6 +36,8 @@ public struct AppSettings: Sendable, Equatable {
         self.autoLandscapePlayer = autoLandscapePlayer
         self.preloadMode = preloadMode
         self.multilingualSearchEnabled = multilingualSearchEnabled
+        self.videoCacheLimit = videoCacheLimit
+        self.allowLargeCellularBuffer = allowLargeCellularBuffer
     }
 }
 
@@ -69,6 +75,8 @@ public final class SettingsStore {
         static let autoLandscapePlayer = "ah_auto_landscape_player"
         static let preloadMode = "ah_preload_mode"
         static let multilingualSearchEnabled = "ah_multilingual_search_enabled"
+        static let videoCacheLimit = "ah_video_cache_limit"
+        static let allowLargeCellularBuffer = "ah_allow_large_cellular_buffer"
     }
 
     @ObservationIgnored
@@ -77,6 +85,10 @@ public final class SettingsStore {
     private nonisolated let preloadModeBox: LockedValueBox<PreloadMode>
     @ObservationIgnored
     private nonisolated let multilingualSearchBox: LockedValueBox<Bool>
+    @ObservationIgnored
+    private nonisolated let videoCacheLimitBox: LockedValueBox<VideoCacheLimit>
+    @ObservationIgnored
+    private nonisolated let allowLargeCellularBufferBox: LockedValueBox<Bool>
 
     public var themeId: AhThemeId {
         didSet {
@@ -143,6 +155,22 @@ public final class SettingsStore {
         }
     }
 
+    public var videoCacheLimit: VideoCacheLimit {
+        didSet {
+            guard videoCacheLimit != oldValue else { return }
+            defaults.set(videoCacheLimit.rawValue, forKey: Keys.videoCacheLimit)
+            videoCacheLimitBox.set(videoCacheLimit)
+        }
+    }
+
+    public var allowLargeCellularBuffer: Bool {
+        didSet {
+            guard allowLargeCellularBuffer != oldValue else { return }
+            defaults.set(allowLargeCellularBuffer, forKey: Keys.allowLargeCellularBuffer)
+            allowLargeCellularBufferBox.set(allowLargeCellularBuffer)
+        }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let loadedTheme = AhThemeId.fromCssKey(defaults.string(forKey: Keys.theme))
@@ -156,6 +184,9 @@ public final class SettingsStore {
         let loadedPreload = defaults.string(forKey: Keys.preloadMode)
             .flatMap(PreloadMode.init(rawValue:)) ?? .aggressive
         let loadedMultilingual = defaults.object(forKey: Keys.multilingualSearchEnabled) as? Bool ?? true
+        let loadedCacheLimit = defaults.string(forKey: Keys.videoCacheLimit)
+            .flatMap(VideoCacheLimit.init(rawValue:)) ?? .auto
+        let loadedCellularBuffer = defaults.object(forKey: Keys.allowLargeCellularBuffer) as? Bool ?? false
 
         self.themeId = loadedTheme
         self.defaultViewMode = loadedViewMode
@@ -166,8 +197,12 @@ public final class SettingsStore {
         self.autoLandscapePlayer = loadedAutoLandscape
         self.preloadMode = loadedPreload
         self.multilingualSearchEnabled = loadedMultilingual
+        self.videoCacheLimit = loadedCacheLimit
+        self.allowLargeCellularBuffer = loadedCellularBuffer
         self.preloadModeBox = LockedValueBox(loadedPreload)
         self.multilingualSearchBox = LockedValueBox(loadedMultilingual)
+        self.videoCacheLimitBox = LockedValueBox(loadedCacheLimit)
+        self.allowLargeCellularBufferBox = LockedValueBox(loadedCellularBuffer)
     }
 
     public var snapshot: AppSettings {
@@ -180,7 +215,9 @@ public final class SettingsStore {
             doubleTapSeekSeconds: doubleTapSeekSeconds,
             autoLandscapePlayer: autoLandscapePlayer,
             preloadMode: preloadMode,
-            multilingualSearchEnabled: multilingualSearchEnabled
+            multilingualSearchEnabled: multilingualSearchEnabled,
+            videoCacheLimit: videoCacheLimit,
+            allowLargeCellularBuffer: allowLargeCellularBuffer
         )
     }
 
@@ -190,5 +227,13 @@ public final class SettingsStore {
 
     public nonisolated func currentMultilingualSearchEnabledNonisolated() -> Bool {
         multilingualSearchBox.get()
+    }
+
+    public nonisolated func currentVideoCacheLimitNonisolated() -> VideoCacheLimit {
+        videoCacheLimitBox.get()
+    }
+
+    public nonisolated func currentAllowLargeCellularBufferNonisolated() -> Bool {
+        allowLargeCellularBufferBox.get()
     }
 }

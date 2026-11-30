@@ -31,20 +31,26 @@ public final class DetailViewModel {
     @ObservationIgnored
     private let preloader: AnimePreloader?
     @ObservationIgnored
+    private let networkPolicy: NetworkPolicy?
+    @ObservationIgnored
     private var loadTask: Task<Void, Never>?
     @ObservationIgnored
     private var observerTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var networkObserverTask: Task<Void, Never>?
     @ObservationIgnored
     private var lastPreloadedKey: String?
 
     public init(
         animeId: String,
         repository: AnimeHeavenRepository,
-        preloader: AnimePreloader? = nil
+        preloader: AnimePreloader? = nil,
+        networkPolicy: NetworkPolicy? = nil
     ) {
         self.animeId = animeId
         self.repository = repository
         self.preloader = preloader
+        self.networkPolicy = networkPolicy
     }
 
     public var displayedEpisodes: [EpisodeItem] {
@@ -53,19 +59,31 @@ public final class DetailViewModel {
     }
     deinit {
         observerTask?.cancel()
+        networkObserverTask?.cancel()
         loadTask?.cancel()
     }
 
     public func startObserving() {
-        guard observerTask == nil else { return }
-        let db = repository.database
-        observerTask = Task { [weak self] in
-            let stream = await db.observeChanges()
-            await self?.refreshLocalState()
-            for await event in stream {
-                guard !Task.isCancelled, let self else { break }
-                if event == .bookmarks || event == .watchProgress {
-                    await self.refreshLocalState()
+        if observerTask == nil {
+            let db = repository.database
+            observerTask = Task { [weak self] in
+                let stream = await db.observeChanges()
+                await self?.refreshLocalState()
+                for await event in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    if event == .bookmarks || event == .watchProgress {
+                        await self.refreshLocalState()
+                    }
+                }
+            }
+        }
+        if networkObserverTask == nil, let policy = networkPolicy {
+            networkObserverTask = Task { [weak self] in
+                for await transition in policy.observeNetworkTransitions() {
+                    guard !Task.isCancelled, let self else { break }
+                    if transition.snapshot.isConnected && (transition.cameOnline || transition.routeChanged) && (self.errorMessage != nil || self.detail == nil) && !self.isLoading {
+                        self.load(forceRefresh: true)
+                    }
                 }
             }
         }
@@ -74,6 +92,8 @@ public final class DetailViewModel {
     public func stopObserving() {
         observerTask?.cancel()
         observerTask = nil
+        networkObserverTask?.cancel()
+        networkObserverTask = nil
     }
 
     public func load(forceRefresh: Bool = false) {

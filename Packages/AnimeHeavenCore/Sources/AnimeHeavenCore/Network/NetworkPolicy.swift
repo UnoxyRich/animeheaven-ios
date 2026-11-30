@@ -1,78 +1,528 @@
 import Foundation
 import Network
 
-/// Tracks unmetered Wi-Fi/Ethernet vs metered cellular / Low Data Mode reactively via
-/// `NWPathMonitor`. Strictly disables all background video preloading on metered networks.
+public enum NetworkInterfaceKind: String, Sendable, Equatable, Hashable {
+    case wifi
+    case wiredEthernet
+    case cellular
+    case vpn
+    case other
+    case none
+}
+
+public struct NetworkSnapshot: Sendable, Equatable {
+    public let isConnected: Bool
+    public let requiresConnection: Bool
+    public let isMetered: Bool
+    public let isVpn: Bool
+    public let interfaceKind: NetworkInterfaceKind
+    public let interfaceSignature: String
+    public let generation: UInt64
+
+    public init(
+        isConnected: Bool = true,
+        requiresConnection: Bool = false,
+        isMetered: Bool = false,
+        isVpn: Bool = false,
+        interfaceKind: NetworkInterfaceKind = .wifi,
+        interfaceSignature: String = "",
+        generation: UInt64 = 0
+    ) {
+        self.isConnected = isConnected
+        self.requiresConnection = requiresConnection
+        self.isMetered = isMetered
+        self.isVpn = isVpn
+        self.interfaceKind = interfaceKind
+        self.interfaceSignature = interfaceSignature
+        self.generation = generation
+    }
+}
+
+public struct NetworkTransition: Sendable, Equatable {
+    public let snapshot: NetworkSnapshot
+    public let routeChanged: Bool
+    public let cameOnline: Bool
+    public let becameUnmetered: Bool
+    public let becameMetered: Bool
+
+    public init(
+        snapshot: NetworkSnapshot,
+        routeChanged: Bool,
+        cameOnline: Bool,
+        becameUnmetered: Bool,
+        becameMetered: Bool
+    ) {
+        self.snapshot = snapshot
+        self.routeChanged = routeChanged
+        self.cameOnline = cameOnline
+        self.becameUnmetered = becameUnmetered
+        self.becameMetered = becameMetered
+    }
+}
+
+internal struct RawNetworkInterface: Sendable, Equatable {
+    let name: String
+    let typeLabel: String
+    let kind: NetworkInterfaceKind
+}
+
+/// Tracks full network path snapshots, interface/VPN route generations, 1.2s offline handoff
+/// debouncing, and Wi-Fi vs metered cellular buffering policies reactively via `NWPathMonitor`.
 public final class NetworkPolicy: @unchecked Sendable {
-    private let monitor = NWPathMonitor()
-    private let monitorQueue = DispatchQueue(label: "me.animeheaven.ios.networkpolicy", qos: .utility)
+    public static let defaultOfflineDebounceSeconds: Double = 1.2
+
+    private let monitor: NWPathMonitor?
+    private let monitorQueue = DispatchQueue(label: "me.animeheaven.ios.networkpolicy", qos: .userInitiated)
     private let lock = NSLock()
-    private var _isMetered: Bool = false
-    private var _isConnected: Bool = true
-    private var continuations: [UUID: AsyncStream<Bool>.Continuation] = [:]
+
+    private var _snapshot: NetworkSnapshot = NetworkSnapshot()
+    private var _hasReceivedInitialPath: Bool = false
+    private var _isInHandoff: Bool = false
+    private var _onlineRecoveryTick: UInt64 = 0
+    private var _offlineDebounceToken: UInt64 = 0
+    private var _offlineDebounceTask: Task<Void, Never>?
+
+    private var unmeteredContinuations: [UUID: AsyncStream<Bool>.Continuation] = [:]
+    private var transitionContinuations: [UUID: AsyncStream<NetworkTransition>.Continuation] = [:]
+    private var connectedWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
     private let preloadModeProvider: @Sendable () -> PreloadMode
+    private let allowLargeCellularBufferProvider: @Sendable () -> Bool
+    private let offlineDebounceSeconds: Double
 
-    public init(preloadModeProvider: @escaping @Sendable () -> PreloadMode) {
+    public init(
+        preloadModeProvider: @escaping @Sendable () -> PreloadMode,
+        allowLargeCellularBufferProvider: @escaping @Sendable () -> Bool = { false },
+        startMonitor: Bool = true,
+        offlineDebounceSeconds: Double = defaultOfflineDebounceSeconds
+    ) {
         self.preloadModeProvider = preloadModeProvider
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let metered = path.isExpensive || path.isConstrained
-            let connected = path.status == .satisfied
-            self.lock.lock()
-            let wasUnmetered = !self._isMetered && self._isConnected
-            self._isMetered = metered
-            self._isConnected = connected
-            let isUnmeteredNow = !metered && connected
-            let activeContinuations = Array(self.continuations.values)
-            self.lock.unlock()
+        self.allowLargeCellularBufferProvider = allowLargeCellularBufferProvider
+        self.offlineDebounceSeconds = max(0, offlineDebounceSeconds)
 
-            if isUnmeteredNow != wasUnmetered {
-                for cont in activeContinuations {
-                    cont.yield(isUnmeteredNow)
+        if startMonitor {
+            let pathMonitor = NWPathMonitor()
+            self.monitor = pathMonitor
+            pathMonitor.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                let interfaces = path.availableInterfaces.map { iface -> RawNetworkInterface in
+                    let lowerName = iface.name.lowercased()
+                    let isVpnName = lowerName.hasPrefix("utun") || lowerName.hasPrefix("ipsec") || lowerName.hasPrefix("ppp")
+                    let kind: NetworkInterfaceKind
+                    let typeLabel: String
+                    switch iface.type {
+                    case .wifi:
+                        kind = isVpnName ? .vpn : .wifi
+                        typeLabel = "wifi"
+                    case .wiredEthernet:
+                        kind = isVpnName ? .vpn : .wiredEthernet
+                        typeLabel = "eth"
+                    case .cellular:
+                        kind = isVpnName ? .vpn : .cellular
+                        typeLabel = "cell"
+                    case .loopback:
+                        kind = .other
+                        typeLabel = "lo"
+                    case .other:
+                        kind = .vpn
+                        typeLabel = "other"
+                    @unknown default:
+                        kind = isVpnName ? .vpn : .other
+                        typeLabel = "unk"
+                    }
+                    return RawNetworkInterface(name: iface.name, typeLabel: typeLabel, kind: kind)
                 }
+                self.applyPathUpdate(
+                    isSatisfied: path.status == .satisfied,
+                    requiresConnection: path.status == .requiresConnection,
+                    isExpensive: path.isExpensive,
+                    isConstrained: path.isConstrained,
+                    interfaces: interfaces
+                )
             }
+            pathMonitor.start(queue: monitorQueue)
+        } else {
+            self.monitor = nil
         }
-        monitor.start(queue: monitorQueue)
     }
 
     deinit {
-        monitor.cancel()
+        monitor?.cancel()
         lock.lock()
-        let active = Array(continuations.values)
-        continuations.removeAll()
+        _offlineDebounceToken &+= 1
+        _offlineDebounceTask?.cancel()
+        _offlineDebounceTask = nil
+        let unmetered = Array(unmeteredContinuations.values)
+        unmeteredContinuations.removeAll()
+        let transitions = Array(transitionContinuations.values)
+        transitionContinuations.removeAll()
+        let waiters = Array(connectedWaiters.values)
+        connectedWaiters.removeAll()
         lock.unlock()
-        for cont in active { cont.finish() }
+        for cont in unmetered { cont.finish() }
+        for cont in transitions { cont.finish() }
+        for waiter in waiters { waiter.resume(returning: false) }
+    }
+
+    internal func applyPathUpdate(
+        isSatisfied: Bool,
+        requiresConnection: Bool,
+        isExpensive: Bool,
+        isConstrained: Bool,
+        interfaces: [RawNetworkInterface]
+    ) {
+        let sortedIfaces = interfaces.sorted {
+            if $0.name != $1.name { return $0.name < $1.name }
+            return $0.typeLabel < $1.typeLabel
+        }
+        let isVpn = sortedIfaces.contains {
+            $0.kind == .vpn || $0.kind == .other ||
+                $0.name.lowercased().hasPrefix("utun") ||
+                $0.name.lowercased().hasPrefix("ipsec")
+        }
+        let hasCellular = sortedIfaces.contains { $0.kind == .cellular }
+        // availableInterfaces can contain alternatives, not just the interface carrying
+        // traffic. In particular, Wi-Fi's presence does not make a VPN over a cellular or
+        // personal-hotspot path unmetered. Respect the system's cost and Low Data flags.
+        let metered = isExpensive || isConstrained
+
+        let interfaceKind: NetworkInterfaceKind
+        if !isSatisfied {
+            interfaceKind = .none
+        } else if isVpn {
+            interfaceKind = .vpn
+        } else if sortedIfaces.contains(where: { $0.kind == .wiredEthernet }) {
+            interfaceKind = .wiredEthernet
+        } else if sortedIfaces.contains(where: { $0.kind == .wifi }) {
+            interfaceKind = .wifi
+        } else if hasCellular {
+            interfaceKind = .cellular
+        } else if !sortedIfaces.isEmpty {
+            interfaceKind = .other
+        } else {
+            interfaceKind = .none
+        }
+
+        let statusTag = isSatisfied ? "sat" : (requiresConnection ? "req" : "unsat")
+        let ifacePart = sortedIfaces.map { "\($0.name):\($0.typeLabel)" }.joined(separator: ",")
+        let signature = "\(ifacePart)|exp=\(isExpensive ? 1 : 0)|con=\(isConstrained ? 1 : 0)|st=\(statusTag)"
+
+        if !isSatisfied {
+            handleUnsatisfiedPath(
+                requiresConnection: requiresConnection,
+                metered: metered,
+                signature: signature
+            )
+            return
+        }
+
+        lock.lock()
+        _offlineDebounceToken &+= 1
+        _offlineDebounceTask?.cancel()
+        _offlineDebounceTask = nil
+        let wasInHandoff = _isInHandoff
+        _isInHandoff = false
+
+        let prev = _snapshot
+        let hadInitial = _hasReceivedInitialPath
+        _hasReceivedInitialPath = true
+
+        let wasConnected = prev.isConnected
+        let wasUnmetered = prev.isConnected && !prev.isMetered
+        let isUnmeteredNow = !metered
+
+        let cameOnline = hadInitial && !wasConnected
+        let sigChanged = hadInitial && (signature != prev.interfaceSignature)
+        let routeChanged = cameOnline || sigChanged || wasInHandoff
+        let newGen = routeChanged ? (prev.generation &+ 1) : prev.generation
+
+        if cameOnline || wasInHandoff {
+            _onlineRecoveryTick &+= 1
+        }
+
+        let newSnap = NetworkSnapshot(
+            isConnected: true,
+            requiresConnection: false,
+            isMetered: metered,
+            isVpn: isVpn,
+            interfaceKind: interfaceKind,
+            interfaceSignature: signature,
+            generation: newGen
+        )
+        _snapshot = newSnap
+
+        let becameUnmetered = hadInitial && !wasUnmetered && isUnmeteredNow
+        let becameMetered = hadInitial && metered && (!prev.isMetered || !wasConnected)
+        let shouldEmitTransition = routeChanged || becameUnmetered || becameMetered
+        let shouldEmitUnmetered = hadInitial && (isUnmeteredNow != wasUnmetered)
+
+        let transitionListeners = shouldEmitTransition ? Array(transitionContinuations.values) : []
+        let unmeteredListeners = shouldEmitUnmetered ? Array(unmeteredContinuations.values) : []
+        let waiters = Array(connectedWaiters.values)
+        connectedWaiters.removeAll()
+        lock.unlock()
+
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+        if shouldEmitTransition {
+            let transition = NetworkTransition(
+                snapshot: newSnap,
+                routeChanged: routeChanged,
+                cameOnline: cameOnline,
+                becameUnmetered: becameUnmetered,
+                becameMetered: becameMetered
+            )
+            for cont in transitionListeners {
+                cont.yield(transition)
+            }
+        }
+        if shouldEmitUnmetered {
+            for cont in unmeteredListeners {
+                cont.yield(isUnmeteredNow)
+            }
+        }
+    }
+
+    private func handleUnsatisfiedPath(
+        requiresConnection: Bool,
+        metered: Bool,
+        signature: String
+    ) {
+        lock.lock()
+        let hadInitial = _hasReceivedInitialPath
+        if !hadInitial {
+            _hasReceivedInitialPath = true
+            _isInHandoff = false
+            _snapshot = NetworkSnapshot(
+                isConnected: false,
+                requiresConnection: requiresConnection,
+                isMetered: metered,
+                isVpn: false,
+                interfaceKind: .none,
+                interfaceSignature: signature,
+                generation: _snapshot.generation
+            )
+            lock.unlock()
+            return
+        }
+
+        if !_snapshot.isConnected {
+            _isInHandoff = false
+            _snapshot = NetworkSnapshot(
+                isConnected: false,
+                requiresConnection: requiresConnection,
+                isMetered: metered,
+                isVpn: false,
+                interfaceKind: .none,
+                interfaceSignature: signature,
+                generation: _snapshot.generation
+            )
+            lock.unlock()
+            return
+        }
+
+        // Currently online: immediately enter handoff grace window so mirrors aren't poisoned,
+        // and debounce committing offline state so brief Wi-Fi <-> Cellular / VPN switches stay seamless.
+        _isInHandoff = true
+        _offlineDebounceToken &+= 1
+        let token = _offlineDebounceToken
+        _offlineDebounceTask?.cancel()
+
+        if offlineDebounceSeconds <= 0 {
+            _offlineDebounceTask = nil
+            lock.unlock()
+            commitOfflineState(requiresConnection: requiresConnection, metered: metered, signature: signature, expectedToken: token)
+            return
+        }
+
+        let delayNs = UInt64(max(1, (offlineDebounceSeconds * 1_000_000_000.0).rounded()))
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.commitOfflineState(
+                requiresConnection: requiresConnection,
+                metered: metered,
+                signature: signature,
+                expectedToken: token
+            )
+        }
+        _offlineDebounceTask = task
+        lock.unlock()
+    }
+
+    private func commitOfflineState(
+        requiresConnection: Bool,
+        metered: Bool,
+        signature: String,
+        expectedToken: UInt64
+    ) {
+        lock.lock()
+        guard _offlineDebounceToken == expectedToken, _isInHandoff else {
+            lock.unlock()
+            return
+        }
+        _offlineDebounceTask = nil
+        _isInHandoff = false
+        let prev = _snapshot
+        let wasUnmetered = prev.isConnected && !prev.isMetered
+        let newSnap = NetworkSnapshot(
+            isConnected: false,
+            requiresConnection: requiresConnection,
+            isMetered: metered,
+            isVpn: false,
+            interfaceKind: .none,
+            interfaceSignature: signature,
+            generation: prev.generation &+ 1
+        )
+        _snapshot = newSnap
+        let transitionListeners = Array(transitionContinuations.values)
+        let unmeteredListeners = wasUnmetered ? Array(unmeteredContinuations.values) : []
+        lock.unlock()
+
+        let transition = NetworkTransition(
+            snapshot: newSnap,
+            routeChanged: true,
+            cameOnline: false,
+            becameUnmetered: false,
+            becameMetered: false
+        )
+        for cont in transitionListeners {
+            cont.yield(transition)
+        }
+        for cont in unmeteredListeners {
+            cont.yield(false)
+        }
     }
 
     public static func resolveEffectiveMode(configured: PreloadMode, metered: Bool) -> PreloadMode {
         metered ? .dataSaver : configured
     }
 
-    public func observeUnmeteredTransitions() -> AsyncStream<Bool> {
+    public func observeNetworkTransitions() -> AsyncStream<NetworkTransition> {
         let id = UUID()
-        return AsyncStream { continuation in
+        return AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
             lock.lock()
-            continuations[id] = continuation
+            transitionContinuations[id] = continuation
             lock.unlock()
             continuation.onTermination = { [weak self] _ in
                 guard let self else { return }
                 self.lock.lock()
-                self.continuations.removeValue(forKey: id)
+                self.transitionContinuations.removeValue(forKey: id)
                 self.lock.unlock()
             }
         }
     }
 
+    public func observeUnmeteredTransitions() -> AsyncStream<Bool> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            lock.lock()
+            unmeteredContinuations[id] = continuation
+            lock.unlock()
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.lock.lock()
+                self.unmeteredContinuations.removeValue(forKey: id)
+                self.lock.unlock()
+            }
+        }
+    }
+
+    public func awaitConnected(timeoutSeconds: Double) async -> Bool {
+        if !isInHandoffOrOffline {
+            return true
+        }
+        guard timeoutSeconds > 0, !Task.isCancelled else { return false }
+
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if self.registerConnectedWaiter(id: waiterId, continuation: continuation) {
+                    let timeoutNs = UInt64(max(1, (timeoutSeconds * 1_000_000_000.0).rounded()))
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNs)
+                        self?.resolveConnectedWaiter(id: waiterId, connected: false)
+                    }
+                }
+            }
+        } onCancel: {
+            self.resolveConnectedWaiter(id: waiterId, connected: false)
+        }
+    }
+
+    private func registerConnectedWaiter(id: UUID, continuation: CheckedContinuation<Bool, Never>) -> Bool {
+        lock.lock()
+        if _snapshot.isConnected && !_isInHandoff {
+            lock.unlock()
+            continuation.resume(returning: true)
+            return false
+        }
+        if Task.isCancelled {
+            lock.unlock()
+            continuation.resume(returning: false)
+            return false
+        }
+        connectedWaiters[id] = continuation
+        lock.unlock()
+        return true
+    }
+
+    private func resolveConnectedWaiter(id: UUID, connected: Bool) {
+        lock.lock()
+        let waiter = connectedWaiters.removeValue(forKey: id)
+        lock.unlock()
+        waiter?.resume(returning: connected)
+    }
+
+    public var snapshot: NetworkSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return _snapshot
+    }
+
+    public var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _snapshot.generation
+    }
+
     public var isMetered: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return _isMetered
+        return _snapshot.isMetered
     }
 
     public var isConnected: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return _isConnected
+        return _snapshot.isConnected
+    }
+
+    public var isVpn: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _snapshot.isVpn
+    }
+
+    public var isInHandoffOrOffline: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !_snapshot.isConnected || _isInHandoff
+    }
+
+    public var onlineRecoveryTick: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _onlineRecoveryTick
+    }
+
+    public var allowLargeCellularBuffer: Bool {
+        allowLargeCellularBufferProvider()
     }
 
     public var effectiveMode: PreloadMode {
@@ -83,8 +533,29 @@ public final class NetworkPolicy: @unchecked Sendable {
         effectiveMode != .dataSaver && !isMetered
     }
 
+    public var allowWatchNextVideoPreload: Bool {
+        preloadModeProvider() != .dataSaver && (!isMetered || allowLargeCellularBuffer)
+    }
+
     public var allowBackgroundCatalogPreload: Bool {
         effectiveMode != .dataSaver
+    }
+
+    /// Active playback sliding disk lookahead window:
+    /// 512 MB on unmetered Wi-Fi/Ethernet/VPN-over-Wi-Fi (or cellular override), 64 MB on metered cellular.
+    public var activeStreamingAheadWindowBytes: Int64 {
+        (!isMetered || allowLargeCellularBuffer) ? 512 * 1024 * 1024 : 64 * 1024 * 1024
+    }
+
+    /// Active playback Tier-A pinned lookahead window:
+    /// 128 MB unmetered/override, 32 MB metered cellular.
+    public var activeStreamingPinAheadBytes: Int64 {
+        (!isMetered || allowLargeCellularBuffer) ? 128 * 1024 * 1024 : 32 * 1024 * 1024
+    }
+
+    /// Active playback parallel chunk worker concurrency: 4 unmetered/override, 2 cellular.
+    public var activeStreamingConcurrency: Int {
+        (!isMetered || allowLargeCellularBuffer) ? 4 : 2
     }
 
     public var maxContinueWatchingCount: Int {
@@ -195,8 +666,8 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var nextEpisodeInitialBytes: Int64 {
-        guard !isMetered else { return 0 }
-        switch effectiveMode {
+        guard allowWatchNextVideoPreload else { return 0 }
+        switch preloadModeProvider() {
         case .aggressive: return 6 * 1024 * 1024
         case .balanced: return 4 * 1024 * 1024
         case .dataSaver: return 0
@@ -204,10 +675,10 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var nextEpisodeEscalatedBytes: Int64 {
-        guard !isMetered else { return 0 }
-        switch effectiveMode {
-        case .aggressive: return 20 * 1024 * 1024
-        case .balanced: return 10 * 1024 * 1024
+        guard allowWatchNextVideoPreload else { return 0 }
+        switch preloadModeProvider() {
+        case .aggressive: return 64 * 1024 * 1024
+        case .balanced: return 24 * 1024 * 1024
         case .dataSaver: return 0
         }
     }

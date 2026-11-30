@@ -43,10 +43,17 @@ public actor ImageCacheManager {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil // Dedicated disk cache below avoids writing image bytes twice
         config.httpMaximumConnectionsPerHost = 10
+        config.waitsForConnectivity = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 25
         config.httpAdditionalHeaders = ["User-Agent": AnimeHeavenClient.userAgent]
         self.session = URLSession(configuration: config, delegate: ArtworkImageRedirects(), delegateQueue: nil)
+    }
 
+    public func flushConnections() {
+        session.flush {}
     }
 
     public func warmUp() async {

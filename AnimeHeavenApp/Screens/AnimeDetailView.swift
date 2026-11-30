@@ -23,7 +23,8 @@ struct AnimeDetailView: View {
         _modelStorage = StateObject(wrappedValue: ViewModelStorage(DetailViewModel(
             animeId: animeId,
             repository: container.repository,
-            preloader: container.preloader
+            preloader: container.preloader,
+            networkPolicy: container.networkPolicy
         )))
         self.imageCache = container.imageCacheManager
         self.onPlayEpisode = onPlayEpisode

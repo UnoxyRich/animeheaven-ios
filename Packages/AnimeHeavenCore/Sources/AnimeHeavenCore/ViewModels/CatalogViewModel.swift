@@ -78,33 +78,50 @@ public final class CatalogViewModel {
     @ObservationIgnored
     private let preloader: AnimePreloader?
     @ObservationIgnored
+    private let networkPolicy: NetworkPolicy?
+    @ObservationIgnored
     private var loadTask: Task<Void, Never>?
     @ObservationIgnored
     private var dbObserverTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var networkObserverTask: Task<Void, Never>?
 
     public init(
         kind: CatalogKind,
         repository: AnimeHeavenRepository,
         settingsStore: SettingsStore,
-        preloader: AnimePreloader? = nil
+        preloader: AnimePreloader? = nil,
+        networkPolicy: NetworkPolicy? = nil
     ) {
         self.kind = kind
         self.title = kind.defaultTitle
         self.repository = repository
         self.settingsStore = settingsStore
         self.preloader = preloader
+        self.networkPolicy = networkPolicy
     }
 
     public func startObservingLocalState() {
-        guard dbObserverTask == nil else { return }
-        let db = repository.database
-        dbObserverTask = Task { [weak self] in
-            let stream = await db.observeChanges()
-            await self?.refreshBookmarks()
-            for await event in stream {
-                guard !Task.isCancelled, let self else { break }
-                if event == .bookmarks {
-                    await self.refreshBookmarks()
+        if dbObserverTask == nil {
+            let db = repository.database
+            dbObserverTask = Task { [weak self] in
+                let stream = await db.observeChanges()
+                await self?.refreshBookmarks()
+                for await event in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    if event == .bookmarks {
+                        await self.refreshBookmarks()
+                    }
+                }
+            }
+        }
+        if networkObserverTask == nil, let policy = networkPolicy {
+            networkObserverTask = Task { [weak self] in
+                for await transition in policy.observeNetworkTransitions() {
+                    guard !Task.isCancelled, let self else { break }
+                    if transition.snapshot.isConnected && (transition.cameOnline || transition.routeChanged) && (self.errorMessage != nil || self.items.isEmpty) && !self.isLoading {
+                        self.load(forceRefresh: true)
+                    }
                 }
             }
         }
@@ -113,10 +130,13 @@ public final class CatalogViewModel {
     public func stopObservingLocalState() {
         dbObserverTask?.cancel()
         dbObserverTask = nil
+        networkObserverTask?.cancel()
+        networkObserverTask = nil
     }
 
     deinit {
         dbObserverTask?.cancel()
+        networkObserverTask?.cancel()
         loadTask?.cancel()
     }
 

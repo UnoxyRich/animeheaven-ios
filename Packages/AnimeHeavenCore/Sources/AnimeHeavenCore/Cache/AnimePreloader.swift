@@ -86,6 +86,7 @@ public actor AnimePreloader {
     private var lastContinueItems: [ContinueWatchingItem] = []
     private var lastTopContinueKey: String?
     private var foregroundUserWorkCount: Int = 0
+    private var isPausedForBackground: Bool = false
     private var homeEcosystemTask: Task<Void, Never>?
     private var detailPreloadTask: Task<Void, Never>?
     private var originBackoffUntilMs: Int64 = 0
@@ -114,9 +115,40 @@ public actor AnimePreloader {
     }
 
     public func onUnmeteredNetworkAvailable() {
-        guard let feed = lastHomeFeed else { return }
+        guard !isPausedForBackground, let feed = lastHomeFeed else { return }
         lastHomeSignature = nil
         preloadHomeEcosystem(feed: feed, continueItems: lastContinueItems)
+    }
+
+    public func onNetworkTransition(_ transition: NetworkTransition) async {
+        if transition.becameMetered && !networkPolicy.allowLargeCellularBuffer {
+            homeEcosystemTask?.cancel()
+            homeEcosystemTask = nil
+            detailPreloadTask?.cancel()
+            detailPreloadTask = nil
+            await chunkBooster.cancelPreloadsExcept(Set<String>())
+            return
+        }
+        if transition.becameUnmetered || (transition.cameOnline && !transition.snapshot.isMetered) {
+            onUnmeteredNetworkAvailable()
+        }
+    }
+
+    public func pauseForBackground() async {
+        isPausedForBackground = true
+        homeEcosystemTask?.cancel()
+        homeEcosystemTask = nil
+        detailPreloadTask?.cancel()
+        detailPreloadTask = nil
+        await chunkBooster.cancelPreloadsExcept(Set<String>())
+    }
+
+    public func resumeAfterBackground() {
+        isPausedForBackground = false
+        if networkPolicy.allowBackgroundCatalogPreload, let feed = lastHomeFeed {
+            lastHomeSignature = nil
+            preloadHomeEcosystem(feed: feed, continueItems: lastContinueItems)
+        }
     }
 
     public func preloadImages(
@@ -141,7 +173,7 @@ public actor AnimePreloader {
     ) {
         lastHomeFeed = feed
         lastContinueItems = continueItems
-        guard networkPolicy.allowBackgroundCatalogPreload else { return }
+        guard !isPausedForBackground, networkPolicy.allowBackgroundCatalogPreload else { return }
 
         let sig = "\(feed.banners.first?.animeId ?? "")|\(feed.scheduleItems.count)|\(feed.popularItems.count)|\(networkPolicy.effectiveMode.rawValue)|" +
             continueItems.prefix(5).map(\.targetEpisodeKey).joined(separator: ",")
@@ -373,10 +405,13 @@ public actor AnimePreloader {
         resumePositionMs: Int64 = 0,
         estimatedDurationMs: Int64 = 0,
         highPriority: Bool = true,
-        paced: Bool = false
+        paced: Bool = false,
+        isWatchNext: Bool = false
     ) async -> PreparedEpisodeWarmup? {
-        guard !episodeKey.isEmpty, networkPolicy.allowBackgroundCatalogPreload else { return nil }
-        let effectiveBytes: Int64 = networkPolicy.allowBackgroundVideoPreload ? videoBytes : 0
+        let allowedCatalog = networkPolicy.allowBackgroundCatalogPreload || (isWatchNext && networkPolicy.allowWatchNextVideoPreload)
+        guard !episodeKey.isEmpty, allowedCatalog else { return nil }
+        let allowVideo = isWatchNext ? networkPolicy.allowWatchNextVideoPreload : networkPolicy.allowBackgroundVideoPreload
+        let effectiveBytes: Int64 = allowVideo ? videoBytes : 0
         let prevWarmedBytes = warmedVideoBytesByEpisode[episodeKey] ?? 0
         let first = warmedEpisodes.insert(episodeKey).inserted
         let needsMoreVideo = effectiveBytes > prevWarmedBytes

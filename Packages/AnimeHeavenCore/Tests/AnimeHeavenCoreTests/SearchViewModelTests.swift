@@ -115,4 +115,68 @@ struct SearchViewModelTests {
         #expect(vm.matchedQuery == "Frieren: Beyond Journey's End")
         #expect(vm.fullResults.map(\.title) == ["Full: Frieren: Beyond Journey's End"])
     }
+
+    @Test @MainActor func retryLastSearchPreservesFastModeAndAutoRecoversOnReconnect() async {
+        actor FlakyGateway: SearchGateway {
+            var shouldFail = true
+            var fastCalls = 0
+            var fullCalls = 0
+
+            func setFail(_ fail: Bool) { shouldFail = fail }
+            func fastSearch(query: String) async throws -> [FastSearchItem] {
+                fastCalls += 1
+                if shouldFail { throw URLError(.notConnectedToInternet) }
+                return [FastSearchItem(animeId: "id1", title: "Fast: \(query)", coverUrl: "")]
+            }
+            func fullSearch(query: String) async throws -> ChartFeedResult {
+                fullCalls += 1
+                if shouldFail { throw URLError(.notConnectedToInternet) }
+                return ChartFeedResult(title: query, items: [AnimeCard(id: "id1", title: "Full: \(query)")])
+            }
+            func getRecentSearches() async -> [String] { [] }
+            func deleteRecentSearch(query: String) async {}
+        }
+
+        let policy = NetworkPolicy(
+            preloadModeProvider: { .aggressive },
+            startMonitor: false,
+            offlineDebounceSeconds: 0.01
+        )
+        policy.applyPathUpdate(
+            isSatisfied: false,
+            requiresConnection: false,
+            isExpensive: false,
+            isConstrained: false,
+            interfaces: []
+        )
+
+        let gateway = FlakyGateway()
+        let vm = SearchViewModel(gateway: gateway, debounceMs: 5, networkPolicy: policy)
+        vm.startObservingNetwork()
+        defer { vm.stopObservingNetwork() }
+
+        vm.onQueryChanged("naruto")
+        await vm.waitForCurrentSearch()
+        #expect(!vm.isFullSearchMode)
+        #expect(vm.errorMessage != nil)
+        #expect(await gateway.fastCalls == 1)
+        #expect(await gateway.fullCalls == 0)
+
+        // Network returns -> auto-retries in FAST search mode (not full search!)
+        await gateway.setFail(false)
+        policy.applyPathUpdate(
+            isSatisfied: true,
+            requiresConnection: false,
+            isExpensive: false,
+            isConstrained: false,
+            interfaces: [RawNetworkInterface(name: "en0", typeLabel: "wifi", kind: .wifi)]
+        )
+        for _ in 0..<30 where vm.errorMessage != nil || vm.fastResults.isEmpty {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!vm.isFullSearchMode)
+        #expect(vm.errorMessage == nil)
+        #expect(vm.fastResults.map(\.title) == ["Fast: naruto"])
+        #expect(await gateway.fullCalls == 0)
+    }
 }

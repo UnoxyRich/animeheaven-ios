@@ -321,9 +321,13 @@ struct AnimeHeavenCoreSelfTestMain {
                 s1.themeId = .darkMagenta
                 s1.doubleTapSeekSeconds = 15
                 s1.multilingualSearchEnabled = false
+                s1.videoCacheLimit = .gb4
+                s1.allowLargeCellularBuffer = true
                 let s2 = SettingsStore(defaults: defaults)
                 try check(
-                    s2.themeId == .darkMagenta && s2.doubleTapSeekSeconds == 15 && !s2.multilingualSearchEnabled,
+                    s2.themeId == .darkMagenta && s2.doubleTapSeekSeconds == 15 &&
+                        !s2.multilingualSearchEnabled && s2.videoCacheLimit == .gb4 &&
+                        s2.allowLargeCellularBuffer,
                     "SettingsStore persistence"
                 )
             }
@@ -543,10 +547,48 @@ struct AnimeHeavenCoreSelfTestMain {
             try check(knownLen == 142_000_000, "persisted length mismatch")
 
             let gb: Int64 = 1024 * 1024 * 1024
-            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 2 * gb) == 512 * 1024 * 1024, "2GB disk -> 512MB")
-            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 6 * gb) == 1 * gb, "6GB disk -> 1GB")
-            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 16 * gb) == 2 * gb, "16GB disk -> 2GB")
-            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 1 * gb) == 256 * 1024 * 1024, "quarter cap")
+            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 30 * gb, existingCacheBytes: 0, limit: .auto) == 4 * gb, "30GB disk AUTO -> 4GB")
+            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 12 * gb, existingCacheBytes: 0, limit: .auto) == 3 * gb, "12GB disk AUTO -> 3GB")
+            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 5 * gb, existingCacheBytes: 0, limit: .auto) == 2 * gb, "5GB disk AUTO -> 2GB")
+            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 12 * gb, existingCacheBytes: 0, limit: .gb8) == 8 * gb, "12GB disk 8GB -> 8GB")
+            try check(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 1 * gb, existingCacheBytes: 0, limit: .auto) == 512 * 1024 * 1024, "1GB disk headroom floor")
+        }
+
+        await run("DiskChunkCache: concurrent clear/write and existing v2 file recovery") {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ah-selftest-cache-race-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let cache = DiskChunkCache(rootDirectory: dir, maxCacheBytes: 8 * 1024 * 1024)
+            let key = "ep:race:50000000"
+            await cache.warmUp()
+            await withTaskGroup(of: Void.self) { group in
+                for i in 0..<80 {
+                    group.addTask {
+                        await cache.writeChunk(cacheKey: key, chunkOffset: 0, data: Data(repeating: UInt8(i), count: 4096))
+                    }
+                    if i % 10 == 0 { group.addTask { await cache.clearAll() } }
+                }
+            }
+            let expected = Data(repeating: 0xA5, count: 4096)
+            await cache.writeChunk(cacheKey: key, chunkOffset: 0, data: expected)
+            let liveData = await cache.readChunk(cacheKey: key, chunkOffset: 0)
+            let liveSize = await cache.totalSizeBytes()
+            try check(liveData == expected && liveSize == Int64(expected.count), "concurrent writes corrupted cache")
+
+            let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "chk" }
+            try check(files.count == 1, "superseded cache chunks were not removed")
+            let parts = files[0].deletingPathExtension().lastPathComponent.split(separator: "_")
+            try check(parts.count >= 2, "invalid cache chunk filename")
+            let legacy = dir.appendingPathComponent("\(parts[0])_\(parts[1]).chk")
+            try Data(repeating: 0x11, count: 128).write(to: legacy)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: legacy.path)
+
+            let reloaded = DiskChunkCache(rootDirectory: dir, maxCacheBytes: 8 * 1024 * 1024)
+            let reloadedData = await reloaded.readChunk(cacheKey: key, chunkOffset: 0)
+            let reloadedSize = await reloaded.totalSizeBytes()
+            try check(reloadedData == expected && reloadedSize == Int64(expected.count), "cache restart lost latest chunk")
+            try check(!FileManager.default.fileExists(atPath: legacy.path), "superseded legacy chunk not removed")
         }
 
         await run("NetworkPolicy: strict Wi-Fi-only gating on metered connections") {

@@ -129,6 +129,21 @@ struct MirrorHealthAndCacheTests {
         #expect(parsed.ed?.endMs == 1_400_000)
     }
 
+    @Test func clearTransientCooldownsRestoresFailedHostsWhilePreservingStubs() {
+        let tracker = MirrorHealthTracker(clockMs: { 10_000 })
+        let failed = "https://failed.cdn/v.mp4"
+        let stub = "https://stub.cdn/v.mp4"
+        let untried = "https://untried.cdn/v.mp4"
+
+        tracker.recordFailure(url: failed)
+        tracker.recordStubVideo(url: stub)
+        #expect(tracker.rankMirrors([failed, untried, stub]) == [untried, failed, stub])
+
+        tracker.clearTransientCooldowns()
+        // Failed host returns to original order (Tier 1), stub stays demoted (Tier 3)
+        #expect(tracker.rankMirrors([failed, untried, stub]) == [failed, untried, stub])
+    }
+
     @Test func durationFormatterFormatsMinutesAndHours() {
         #expect(DurationFormatter.format(ms: 0) == "00:00")
         #expect(DurationFormatter.format(ms: 65_000) == "01:05")

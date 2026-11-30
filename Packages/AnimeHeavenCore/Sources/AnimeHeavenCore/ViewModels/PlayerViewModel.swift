@@ -33,13 +33,32 @@ public struct PreparedNextEpisode: Sendable {
         self.skipTimes = skipTimes
         self.durationMs = durationMs
     }
+
+    public func withUpdatedURL(_ newURL: URL, descriptor: StreamSessionDescriptor? = nil) -> PreparedNextEpisode {
+        PreparedNextEpisode(
+            episodeKey: episodeKey,
+            stream: stream,
+            rankedMirrors: descriptor?.mirrors ?? rankedMirrors,
+            cacheKey: cacheKey,
+            sessionId: sessionId,
+            descriptor: descriptor ?? self.descriptor,
+            localURL: newURL,
+            skipTimes: skipTimes,
+            durationMs: durationMs
+        )
+    }
 }
 
 @MainActor
 @Observable
 public final class PlayerViewModel {
+    private static let freshGateCooldownMs: Int64 = 10_000
+
     public private(set) var isLoading: Bool = true
     public private(set) var isDiskCacheWarm: Bool = false
+    public private(set) var isReconnecting: Bool = false
+    public private(set) var statusBanner: String?
+    public private(set) var proxyReloadNonce: Int = 0
     public private(set) var errorMessage: String?
     public private(set) var stream: EpisodeStream?
     public private(set) var mirrorState: MirrorQueueState = MirrorQueueState(sources: [])
@@ -76,11 +95,25 @@ public final class PlayerViewModel {
     @ObservationIgnored
     private var nextPreloadTask: Task<Void, Never>?
     @ObservationIgnored
+    private var networkObserverTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var reconnectWaitTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var mirrorRefreshTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var stallRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored
     private var activeProxySessionId: String?
+    @ObservationIgnored
+    private var activeDescriptor: StreamSessionDescriptor?
     @ObservationIgnored
     private var activeCacheKey: String?
     @ObservationIgnored
+    private var activeEpisodeKey: String?
+    @ObservationIgnored
     private var attemptedFreshGate: Bool = false
+    @ObservationIgnored
+    private var lastFreshGateAttemptAtMs: Int64 = 0
     @ObservationIgnored
     private var hasRecordedStartForAttempt: Bool = false
     @ObservationIgnored
@@ -91,6 +124,23 @@ public final class PlayerViewModel {
     private var hasEscalatedNextEpisode: Bool = false
     @ObservationIgnored
     private var isUserPriorityActive: Bool = false
+    @ObservationIgnored
+    private var lastKnownPositionMs: Int64 = 0
+    @ObservationIgnored
+    private var hasKnownPlaybackPosition = false
+    @ObservationIgnored
+    private var backgroundedAtNetworkGen: UInt64 = 0
+    @ObservationIgnored
+    private var skipTimesTitle: String = ""
+    @ObservationIgnored
+    private var skipTimesLabel: String = ""
+    @ObservationIgnored
+    private var isRecoveringStall: Bool = false
+
+    private func rememberPlaybackPosition(_ positionMs: Int64) {
+        lastKnownPositionMs = max(0, positionMs)
+        hasKnownPlaybackPosition = true
+    }
 
     public init(
         animeId: String,
@@ -116,19 +166,83 @@ public final class PlayerViewModel {
         self.preloader = preloader
     }
 
+    deinit {
+        loadTask?.cancel()
+        skipTask?.cancel()
+        nextPreloadTask?.cancel()
+        networkObserverTask?.cancel()
+        reconnectWaitTask?.cancel()
+        mirrorRefreshTask?.cancel()
+        stallRecoveryTask?.cancel()
+    }
+
+    private func startNetworkObserverIfNeeded() {
+        guard networkObserverTask == nil else { return }
+        let policy = networkPolicy
+        networkObserverTask = Task { [weak self] in
+            for await transition in policy.observeNetworkTransitions() {
+                guard !Task.isCancelled, let self else { break }
+                self.handleNetworkTransition(transition)
+            }
+        }
+    }
+
+    private func handleNetworkTransition(_ transition: NetworkTransition) {
+        if transition.snapshot.isConnected && (transition.cameOnline || transition.routeChanged) {
+            if !skipTimesResolved && !skipTimesTitle.isEmpty && !skipTimesLabel.isEmpty {
+                fetchSkipTimesAsync(title: skipTimesTitle, episodeLabel: skipTimesLabel)
+            }
+            if (isReconnecting || errorMessage != nil), let epKey = stream?.episodeKey ?? activeEpisodeKey {
+                let resumeMs = hasKnownPlaybackPosition ? lastKnownPositionMs : nil
+                loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: resumeMs)
+                return
+            }
+        }
+
+        if transition.routeChanged && transition.snapshot.isConnected {
+            if let epKey = stream?.episodeKey, errorMessage == nil, !isLoading {
+                refreshMirrorsInPlace(episodeKey: epKey)
+            }
+        }
+    }
+
     public func loadEpisode(episodeKey: String, forceRefreshGate: Bool = false, resumeOverrideMs: Int64? = nil) {
+        startNetworkObserverIfNeeded()
         loadTask?.cancel()
         skipTask?.cancel()
         nextPreloadTask?.cancel()
         nextPreloadTask = nil
+        reconnectWaitTask?.cancel()
+        reconnectWaitTask = nil
+        mirrorRefreshTask?.cancel()
+        mirrorRefreshTask = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+
+        let isSwitchingEpisode = activeEpisodeKey != episodeKey
+        activeEpisodeKey = episodeKey
         isLoading = true
         isDiskCacheWarm = false
+        isReconnecting = false
+        statusBanner = nil
+        isRecoveringStall = false
         errorMessage = nil
         playbackURL = nil
         initialDurationMs = 0
+        if let resumeOverrideMs {
+            rememberPlaybackPosition(resumeOverrideMs)
+        } else if isSwitchingEpisode {
+            lastKnownPositionMs = 0
+            hasKnownPlaybackPosition = false
+        }
         skipTimes = EpisodeSkipTimes()
         skipTimesResolved = false
+        skipTimesTitle = ""
+        skipTimesLabel = ""
         attemptedFreshGate = forceRefreshGate
+        if forceRefreshGate {
+            lastFreshGateAttemptAtMs = currentTimeMs()
+        }
         hasRecordedStartForAttempt = false
         hasPreloadedNextForEpisode = false
         hasEscalatedNextEpisode = false
@@ -177,6 +291,7 @@ public final class PlayerViewModel {
                             try Task.checkCancellation()
                             self.stream = cachedStream
                             self.initialResumePositionMs = resumeMs
+                            self.rememberPlaybackPosition(resumeMs)
                             self.initialDurationMs = knownDur
                             self.isDiskCacheWarm = true
                             if let resolvedId = cachedStream.animeId, !resolvedId.isEmpty {
@@ -197,14 +312,7 @@ public final class PlayerViewModel {
                             self.isLoading = false
                             await self.chunkBooster.probeMirrorsInBackground(urls: cachedStream.videoSources)
                             if await self.repository.isCachedStreamStale(episodeKey: episodeKey) {
-                                let aId = self.animeId.isEmpty ? nil : self.animeId
-                                Task.detached(priority: .utility) { [repository = self.repository] in
-                                    _ = try? await repository.resolveEpisodeStream(
-                                        episodeKey: episodeKey,
-                                        animeId: aId,
-                                        forceRefresh: true
-                                    )
-                                }
+                                self.refreshMirrorsInPlace(episodeKey: episodeKey)
                             }
                             return
                         }
@@ -228,6 +336,7 @@ public final class PlayerViewModel {
                 try Task.checkCancellation()
                 self.stream = resolved
                 self.initialResumePositionMs = resumeMs
+                self.rememberPlaybackPosition(resumeMs)
                 self.initialDurationMs = knownDur
                 if let resolvedId = resolved.animeId, !resolvedId.isEmpty {
                     self.animeId = resolvedId
@@ -287,14 +396,73 @@ public final class PlayerViewModel {
             } catch {
                 if !Task.isCancelled {
                     self.isLoading = false
-                    self.errorMessage = error.localizedDescription
                     await self.setUserPriority(false)
+                    if self.networkPolicy.isInHandoffOrOffline {
+                        self.enterReconnectingState(
+                            reason: "Waiting for network…",
+                            resumeFromMs: self.hasKnownPlaybackPosition ? self.lastKnownPositionMs : nil
+                        )
+                    } else {
+                        self.errorMessage = error.localizedDescription
+                    }
                 }
             }
         }
     }
 
+    public func refreshMirrorsInPlace(episodeKey: String) {
+        mirrorRefreshTask?.cancel()
+        let aId = animeId.isEmpty ? nil : animeId
+        mirrorRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            guard let fresh = try? await self.repository.resolveEpisodeStream(
+                episodeKey: episodeKey,
+                animeId: aId,
+                forceRefresh: true
+            ), !Task.isCancelled else { return }
+            await self.applyFreshMirrorsInPlace(episodeKey: episodeKey, fresh: fresh)
+        }
+    }
+
+    private func applyFreshMirrorsInPlace(episodeKey: String, fresh: EpisodeStream) async {
+        guard stream?.episodeKey == episodeKey, !fresh.videoSources.isEmpty else { return }
+        let ranked = chunkBooster.mirrorHealthTracker.rankMirrors(fresh.videoSources)
+        guard !ranked.isEmpty else { return }
+
+        stream = fresh
+        mirrorState = MirrorQueueState(sources: ranked, activeIndex: 0, exhausted: false)
+        if let sid = activeProxySessionId {
+            activeDescriptor = activeDescriptor?.replacingMirrors(ranked)
+            await chunkBooster.updateSessionMirrors(sessionId: sid, mirrors: ranked)
+            await proxyServer.updateSessionMirrors(sessionId: sid, mirrors: ranked)
+        }
+        await chunkBooster.probeMirrorsInBackground(urls: fresh.videoSources)
+
+        // Also silently refresh prepared Watch Next mirrors if present
+        if let prepared = preparedNextEpisode {
+            let nextEpKey = prepared.episodeKey
+            let nextSid = prepared.sessionId
+            let aId = animeId.isEmpty ? nil : animeId
+            Task.detached(priority: .utility) { [repository, chunkBooster, proxyServer] in
+                guard let freshNext = try? await repository.resolveEpisodeStream(
+                    episodeKey: nextEpKey,
+                    animeId: aId,
+                    forceRefresh: true
+                ), !freshNext.videoSources.isEmpty else { return }
+                let rankedNext = chunkBooster.mirrorHealthTracker.rankMirrors(freshNext.videoSources)
+                await proxyServer.updateSessionMirrors(sessionId: nextSid, mirrors: rankedNext)
+            }
+        }
+    }
+
     public func onPlaybackStarted(durationMs: Int64) {
+        isReconnecting = false
+        statusBanner = nil
+        isRecoveringStall = false
+        attemptedFreshGate = false
+        if durationMs > 0 {
+            initialDurationMs = durationMs
+        }
         if !hasRecordedStartForAttempt, let currentUrl = mirrorState.currentUrl {
             hasRecordedStartForAttempt = true
             let elapsed = max(1, currentTimeMs() - mirrorAttemptStartedAtMs)
@@ -315,11 +483,11 @@ public final class PlayerViewModel {
     }
 
     /// Called once the active episode has built a comfortable forward buffer (>= 15s) to
-    /// escalate Watch Next from 6 MB -> 20 MB on unmetered Wi-Fi.
+    /// escalate Watch Next up to 64 MB (aggressive) / 24 MB (balanced) on Wi-Fi or Cellular override.
     public func onPlaybackHealthyBufferAhead() {
         guard !hasEscalatedNextEpisode,
               let nextKey = stream?.nextEpisodeKey, !nextKey.isEmpty,
-              networkPolicy.allowBackgroundVideoPreload else { return }
+              networkPolicy.allowWatchNextVideoPreload else { return }
         let escalatedBytes = networkPolicy.nextEpisodeEscalatedBytes
         guard escalatedBytes > networkPolicy.nextEpisodeInitialBytes else { return }
         hasEscalatedNextEpisode = true
@@ -345,14 +513,20 @@ public final class PlayerViewModel {
 
         preparedNextEpisode = nil
         stream = next.stream
+        activeEpisodeKey = next.episodeKey
         mirrorState = MirrorQueueState(sources: next.rankedMirrors, activeIndex: 0, exhausted: false)
         activeProxySessionId = next.sessionId
+        activeDescriptor = next.descriptor
         activeCacheKey = next.cacheKey
         usesProxyStream = true
         isLoading = false
         isDiskCacheWarm = true
+        isReconnecting = false
+        statusBanner = nil
+        isRecoveringStall = false
         errorMessage = nil
         initialResumePositionMs = 0
+        rememberPlaybackPosition(0)
         initialDurationMs = next.durationMs
         if let resolvedId = next.stream.animeId, !resolvedId.isEmpty {
             animeId = resolvedId
@@ -361,7 +535,7 @@ public final class PlayerViewModel {
             animeTitle = next.stream.animeTitle
         }
         skipTimes = next.skipTimes
-        skipTimesResolved = next.skipTimes.op != nil || next.skipTimes.ed != nil
+        skipTimesResolved = !next.skipTimes.failedTransiently && (next.skipTimes.op != nil || next.skipTimes.ed != nil)
         attemptedFreshGate = false
         hasRecordedStartForAttempt = false
         hasPreloadedNextForEpisode = false
@@ -394,6 +568,8 @@ public final class PlayerViewModel {
     }
 
     public func onPlayheadTick(positionMs: Int64, durationMs: Int64) {
+        rememberPlaybackPosition(positionMs)
+        if durationMs > 0 { initialDurationMs = durationMs }
         let opEndMs = skipTimes.op?.endMs ?? Int64(settingsStore.skipOpSeconds) * 1000
         Task {
             await chunkBooster.updatePlayhead(
@@ -405,30 +581,185 @@ public final class PlayerViewModel {
     }
 
     public func onPlaybackError(resumeFromMs: Int64) {
-        guard !isLoading, !mirrorState.exhausted else { return }
-        if let failing = mirrorState.currentUrl {
-            chunkBooster.mirrorHealthTracker.recordFailure(url: failing)
-        }
-        let nextState = mirrorState.advanceOnError()
-        mirrorState = nextState
-        hasRecordedStartForAttempt = false
+        rememberPlaybackPosition(resumeFromMs)
+        guard !isLoading else { return }
 
-        if !nextState.exhausted, let nextUrl = nextState.currentUrl {
-            initialResumePositionMs = resumeFromMs
-            let reordered = [nextUrl] + nextState.sources.filter { $0 != nextUrl }
-            let epKey = stream?.episodeKey ?? ""
-            switchPlayback(to: reordered, episodeKey: epKey, resumeMs: resumeFromMs)
+        if networkPolicy.isInHandoffOrOffline {
+            enterReconnectingState(reason: "Waiting for network…", resumeFromMs: lastKnownPositionMs)
             return
         }
 
-        if !attemptedFreshGate, let epKey = stream?.episodeKey {
+        if !mirrorState.exhausted {
+            if let failing = mirrorState.currentUrl {
+                chunkBooster.mirrorHealthTracker.recordFailure(url: failing)
+            }
+            let nextState = mirrorState.advanceOnError()
+            mirrorState = nextState
+            hasRecordedStartForAttempt = false
+
+            if !nextState.exhausted, let nextUrl = nextState.currentUrl {
+                initialResumePositionMs = lastKnownPositionMs
+                let reordered = [nextUrl] + nextState.sources.filter { $0 != nextUrl }
+                let epKey = stream?.episodeKey ?? activeEpisodeKey ?? ""
+                switchPlayback(to: reordered, episodeKey: epKey, resumeMs: lastKnownPositionMs)
+                return
+            }
+        }
+
+        let now = currentTimeMs()
+        let canRefreshGate = !attemptedFreshGate || (now - lastFreshGateAttemptAtMs) >= Self.freshGateCooldownMs
+        if canRefreshGate, let epKey = stream?.episodeKey ?? activeEpisodeKey {
             attemptedFreshGate = true
-            initialResumePositionMs = resumeFromMs
-            loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: resumeFromMs)
+            lastFreshGateAttemptAtMs = now
+            initialResumePositionMs = lastKnownPositionMs
+            loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: lastKnownPositionMs)
             return
         }
 
+        isReconnecting = false
+        statusBanner = nil
         errorMessage = "All video mirrors failed to play. Tap Retry to refresh mirrors."
+    }
+
+    public func onPlaybackStalled(currentPositionMs: Int64) {
+        rememberPlaybackPosition(currentPositionMs)
+        guard !isLoading, !isRecoveringStall, errorMessage == nil else { return }
+
+        if networkPolicy.isInHandoffOrOffline {
+            enterReconnectingState(reason: "Reconnecting…", resumeFromMs: lastKnownPositionMs)
+            return
+        }
+
+        isRecoveringStall = true
+        isReconnecting = true
+        statusBanner = "Reconnecting…"
+
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isRecoveringStall = false }
+
+            // 1. Check proxy health first (handles silent socket death / port change)
+            if let health = try? await self.proxyServer.ensureHealthy(),
+               case .restartedNewPort = health,
+               await self.rebindActiveSessionsOnCurrentProxyPort(resumeMs: self.lastKnownPositionMs) {
+                self.isReconnecting = false
+                self.statusBanner = nil
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            // 2. If another untried mirror exists, failover to it cleanly
+            if self.mirrorState.mirrorCount > 1 && !self.mirrorState.advanceOnError().exhausted {
+                self.isReconnecting = false
+                self.statusBanner = nil
+                self.onPlaybackError(resumeFromMs: self.lastKnownPositionMs)
+                return
+            }
+
+            // 3. Single-mirror or last-mirror stall: flush connections & refresh gate.php
+            await self.chunkBooster.onNetworkRouteChanged()
+            let now = self.currentTimeMs()
+            let canRefresh = !self.attemptedFreshGate || (now - self.lastFreshGateAttemptAtMs) >= Self.freshGateCooldownMs
+            if canRefresh, let epKey = self.stream?.episodeKey ?? self.activeEpisodeKey {
+                self.attemptedFreshGate = true
+                self.lastFreshGateAttemptAtMs = now
+                self.loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: self.lastKnownPositionMs)
+                return
+            }
+
+            // Fallback: rebind current session at exact timestamp so AVPlayer re-requests cleanly
+            if self.playbackURL != nil {
+                self.initialResumePositionMs = self.lastKnownPositionMs
+                self.proxyReloadNonce &+= 1
+            }
+            self.isReconnecting = false
+            self.statusBanner = nil
+        }
+    }
+
+    public func retryCurrentEpisode(resumeOverrideMs: Int64? = nil) {
+        guard let epKey = stream?.episodeKey ?? activeEpisodeKey else { return }
+        let targetMs = resumeOverrideMs ?? (hasKnownPlaybackPosition ? lastKnownPositionMs : nil)
+        loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: targetMs)
+    }
+
+    public func handleBackgroundEntry(isInPip: Bool) {
+        if isInPip { return }
+        backgroundedAtNetworkGen = networkPolicy.currentGeneration
+        Task { [chunkBooster] in
+            await chunkBooster.pauseBoostingForBackground()
+        }
+    }
+
+    /// Verifies `LocalStreamProxyServer` health on foreground return, re-registers active + queued
+    /// sessions if iOS reassigned a new port, refreshes stale/post-switch mirrors in-place, and
+    /// always resumes chunk boosting (even when paused).
+    /// Returns `true` if `playbackURL` / `proxyReloadNonce` was updated and `AVPlayer` will reload.
+    @discardableResult
+    public func handleForegroundReturn(
+        currentPositionMs: Int64,
+        wasPlaying: Bool,
+        elapsedBackgroundSec: TimeInterval
+    ) async -> Bool {
+        rememberPlaybackPosition(currentPositionMs)
+        guard let epKey = stream?.episodeKey ?? activeEpisodeKey else { return false }
+
+        var didTriggerReload = false
+        let health = try? await proxyServer.ensureHealthy()
+        switch health {
+        case .restartedNewPort:
+            if await rebindActiveSessionsOnCurrentProxyPort(resumeMs: lastKnownPositionMs) {
+                didTriggerReload = true
+            }
+            await chunkBooster.resumeBoostingAfterBackground()
+        case .restartedSamePort, .healthy, .none:
+            await chunkBooster.resumeBoostingAfterBackground()
+        }
+
+        let routeChanged = networkPolicy.currentGeneration != backgroundedAtNetworkGen
+        if !didTriggerReload && (routeChanged || elapsedBackgroundSec >= 600) && errorMessage == nil && !isLoading {
+            refreshMirrorsInPlace(episodeKey: epKey)
+        }
+
+        if (isReconnecting || errorMessage != nil) && !networkPolicy.isInHandoffOrOffline {
+            let resumeMs = hasKnownPlaybackPosition ? lastKnownPositionMs : nil
+            loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: resumeMs)
+            didTriggerReload = true
+        }
+
+        return didTriggerReload
+    }
+
+    private func rebindActiveSessionsOnCurrentProxyPort(resumeMs: Int64) async -> Bool {
+        guard let descriptor = activeDescriptor else { return false }
+        guard let newURL = try? await proxyServer.registerSession(descriptor) else { return false }
+        if let prepared = preparedNextEpisode,
+           let nextURL = try? await proxyServer.registerSession(prepared.descriptor) {
+            preparedNextEpisode = prepared.withUpdatedURL(nextURL)
+        }
+        initialResumePositionMs = resumeMs
+        playbackURL = newURL
+        proxyReloadNonce &+= 1
+        return true
+    }
+
+    private func enterReconnectingState(reason: String, resumeFromMs: Int64?) {
+        if let resumeFromMs { rememberPlaybackPosition(resumeFromMs) }
+        isReconnecting = true
+        statusBanner = reason
+        errorMessage = nil
+
+        reconnectWaitTask?.cancel()
+        let policy = networkPolicy
+        reconnectWaitTask = Task { [weak self] in
+            let connected = await policy.awaitConnected(timeoutSeconds: 20.0)
+            guard !Task.isCancelled, let self, self.isReconnecting else { return }
+            if connected, let epKey = self.stream?.episodeKey ?? self.activeEpisodeKey {
+                let resumeMs = self.hasKnownPlaybackPosition ? self.lastKnownPositionMs : nil
+                self.loadEpisode(episodeKey: epKey, forceRefreshGate: true, resumeOverrideMs: resumeMs)
+            }
+        }
     }
 
     public func cycleMirrorManually(currentPositionMs: Int64) {
@@ -437,6 +768,7 @@ public final class PlayerViewModel {
         mirrorState = nextState
         hasRecordedStartForAttempt = false
         initialResumePositionMs = currentPositionMs
+        rememberPlaybackPosition(currentPositionMs)
         guard let selected = nextState.currentUrl, let epKey = stream?.episodeKey else { return }
         let reordered = [selected] + nextState.sources.filter { $0 != selected }
         switchPlayback(to: reordered, episodeKey: epKey, resumeMs: currentPositionMs)
@@ -446,6 +778,8 @@ public final class PlayerViewModel {
         loadTask?.cancel()
         playbackURL = nil
         errorMessage = nil
+        isReconnecting = false
+        statusBanner = nil
         isLoading = true
         loadTask = Task { [weak self] in
             guard let self else { return }
@@ -462,14 +796,19 @@ public final class PlayerViewModel {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
-                self.errorMessage = error.localizedDescription
                 await self.setUserPriority(false)
+                if self.networkPolicy.isInHandoffOrOffline {
+                    self.enterReconnectingState(reason: "Waiting for network…", resumeFromMs: resumeMs)
+                } else {
+                    self.errorMessage = error.localizedDescription
+                }
             }
         }
     }
 
     public func persistProgress(positionMs: Int64, durationMs: Int64, forceWatched: Bool = false) {
         guard let stream, !stream.episodeKey.isEmpty else { return }
+        rememberPlaybackPosition(positionMs)
         let aId = animeId
         let aTitle = animeTitle
         let cUrl = coverUrl
@@ -496,8 +835,18 @@ public final class PlayerViewModel {
         skipTask = nil
         nextPreloadTask?.cancel()
         nextPreloadTask = nil
+        networkObserverTask?.cancel()
+        networkObserverTask = nil
+        reconnectWaitTask?.cancel()
+        reconnectWaitTask = nil
+        mirrorRefreshTask?.cancel()
+        mirrorRefreshTask = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+
         let sessionId = activeProxySessionId
         activeProxySessionId = nil
+        activeDescriptor = nil
         activeCacheKey = nil
         let preparedSessionId = preparedNextEpisode?.sessionId
         preparedNextEpisode = nil
@@ -527,7 +876,8 @@ public final class PlayerViewModel {
                 animeTitle: title,
                 episodeLabel: nextLabel,
                 videoBytes: videoBytes,
-                highPriority: true
+                highPriority: true,
+                isWatchNext: true
             ) else { return }
 
             guard !Task.isCancelled,
@@ -608,6 +958,7 @@ public final class PlayerViewModel {
                 throw CancellationError()
             }
             activeProxySessionId = sessionId
+            activeDescriptor = descriptor
             activeCacheKey = cacheKey
             usesProxyStream = true
 
@@ -620,10 +971,10 @@ public final class PlayerViewModel {
             try Task.checkCancellation()
             playbackURL = localURL
         } else {
-            let sessionId = UUID().uuidString
+            let sessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
             let descriptor = StreamSessionDescriptor(
                 sessionId: sessionId, cacheKey: primaryUrl, episodeKey: episodeKey,
-                mirrors: [primaryUrl], totalLength: -1, preferExplicitOrder: true
+                mirrors: orderedMirrors, totalLength: -1, preferExplicitOrder: preferExplicitOrder
             )
             let localURL = try await proxyServer.registerSession(descriptor)
             if Task.isCancelled {
@@ -631,6 +982,7 @@ public final class PlayerViewModel {
                 throw CancellationError()
             }
             activeProxySessionId = sessionId
+            activeDescriptor = descriptor
             activeCacheKey = primaryUrl
             usesProxyStream = true
             playbackURL = localURL
@@ -640,6 +992,7 @@ public final class PlayerViewModel {
     private func teardownActiveSession() async {
         if let sid = activeProxySessionId {
             activeProxySessionId = nil
+            activeDescriptor = nil
             activeCacheKey = nil
             await chunkBooster.stopBoosting(sessionId: sid)
             await proxyServer.unregisterSession(sessionId: sid)
@@ -655,6 +1008,8 @@ public final class PlayerViewModel {
 
     private func fetchSkipTimesAsync(title: String, episodeLabel: String) {
         skipTask?.cancel()
+        skipTimesTitle = title
+        skipTimesLabel = episodeLabel
         guard let epNum = SkipTimesParser.parseEpisodeNumber(episodeLabel), !title.isEmpty else {
             skipTimesResolved = true
             return
@@ -664,7 +1019,9 @@ public final class PlayerViewModel {
             let times = await self.skipTimesClient.fetchSkipTimes(animeTitle: title, episodeNumber: epNum)
             if !Task.isCancelled {
                 self.skipTimes = times
-                self.skipTimesResolved = true
+                if !times.failedTransiently {
+                    self.skipTimesResolved = true
+                }
             }
         }
     }

@@ -15,6 +15,7 @@ public struct AhCoverImage: View {
     @Environment(\.ahPalette) private var palette
     @Environment(\.artworkStore) private var store
     @State private var loaded: Loaded?
+    @State private var loadFailed = false
 
     private struct Loaded {
         let key: String
@@ -73,7 +74,7 @@ public struct AhCoverImage: View {
         }
         .accessibilityHidden(true)
         .clipped()
-        .task(id: "\(sourceKey):\(artwork?.priority.rawValue ?? 0)") {
+        .task(id: "\(sourceKey):\(artwork?.priority.rawValue ?? 0):\(loadFailed ? (store?.onlineRecoveryTick ?? 0) : 0)") {
             guard let resolver = store?.resolver, let artwork else {
                 await display(nil)
                 return
@@ -99,6 +100,7 @@ public struct AhCoverImage: View {
             if let image = await imageCache.image(for: candidate, targetSize: targetSize) {
                 guard !Task.isCancelled else { return }
                 if initialOnly && loaded?.key == sourceKey { return }
+                loadFailed = false
                 let color = artwork?.accentColorHex.flatMap { UInt32($0.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) }
                 withAnimation(.easeOut(duration: 0.18)) {
                     loaded = Loaded(key: sourceKey, url: candidate, image: image, accent: color.map { Color(hex: $0) })
@@ -110,6 +112,9 @@ public struct AhCoverImage: View {
                 }
                 return
             }
+        }
+        if !Task.isCancelled && loaded?.key != sourceKey {
+            loadFailed = true
         }
     }
 }

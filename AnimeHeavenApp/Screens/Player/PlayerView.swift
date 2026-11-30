@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreVideo
 import SwiftUI
 import UIKit
 import OSLog
@@ -28,6 +29,7 @@ struct PlayerView: View {
     @State private var player: AVQueuePlayer = {
         let queue = AVQueuePlayer()
         queue.actionAtItemEnd = .pause
+        queue.automaticallyWaitsToMinimizeStalling = true
         return queue
     }()
     @State private var progress = PlayerProgressModel()
@@ -45,6 +47,27 @@ struct PlayerView: View {
     @State private var showUnlockHint = false
     @State private var isScrubbing = false
 
+    // Scrubbing & seek anti-snapback state
+    @State private var pendingSeekTargetMs: Int64?
+    @State private var pendingSeekSettleUntil: Date?
+    @State private var seekGeneration: UInt64 = 0
+    @State private var isSeekInFlight = false
+    @State private var debouncedPersistTask: Task<Void, Never>?
+    @State private var accumulatedSeekDeltaSec: Int = 0
+
+    // Background / Audio / Stall recovery state
+    @State private var wasPlayingBeforeBackground = false
+    @State private var backgroundedAt: Date?
+    @State private var foregroundPlaybackIntent: Bool?
+    #if DEBUG
+    @State private var liveTestVideoOutput: AVPlayerItemVideoOutput?
+    @State private var liveTestRenderedFrame = false
+    @State private var liveTestSawDoubleSpeed = false
+    @State private var liveTestEndPositionMs: Int64?
+    #endif
+    @State private var wasPlayingBeforeAudioInterruption = false
+    @State private var stallStartedAt: Date?
+
     @State private var resizeMode: VideoResizeMode = .fit
     @State private var playbackRate: Float = 1.0
     @State private var isLandscape: Bool
@@ -60,6 +83,11 @@ struct PlayerView: View {
     @State private var statusObservation: NSKeyValueObservation?
     @State private var timeControlObservation: NSKeyValueObservation?
     @State private var endObserver: NSObjectProtocol?
+    @State private var failedEndObserver: NSObjectProtocol?
+    @State private var stalledObserver: NSObjectProtocol?
+    @State private var audioInterruptionObserver: NSObjectProtocol?
+    @State private var audioRouteChangeObserver: NSObjectProtocol?
+    @State private var mediaResetObserver: NSObjectProtocol?
     @State private var lastPersistedAtMs: Int64 = 0
     @State private var activeDragKind: DragGestureKind?
     @State private var dragStartBrightness: CGFloat = 0.5
@@ -73,11 +101,28 @@ struct PlayerView: View {
 
     private let speedOptions: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
+    private var isLivePlaybackTest: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("-UITestLivePlayback")
+        #else
+        false
+        #endif
+    }
+
+    private var preferredCurrentBufferSeconds: TimeInterval {
+        ProcessInfo.processInfo.physicalMemory <= 4 * 1024 * 1024 * 1024 ? 45 : 60
+    }
+
     init(presentation: PlayerPresentation, container: AppContainer, onDismiss: @escaping () -> Void) {
         self.presentation = presentation
         self.container = container
         self.onDismiss = onDismiss
         _isLandscape = State(initialValue: container.settingsStore.autoLandscapePlayer)
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-UITestLivePlayback") {
+            _playbackRate = State(initialValue: 2.0)
+        }
+        #endif
         _modelStorage = StateObject(wrappedValue: ViewModelStorage(PlayerViewModel(
             animeId: presentation.animeId,
             animeTitle: presentation.animeTitle,
@@ -108,7 +153,20 @@ struct PlayerView: View {
                     .ignoresSafeArea()
             }
 
-            if !isInPipMode && showBufferingSpinner {
+            if !isInPipMode && viewModel.isReconnecting && viewModel.errorMessage == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(palette.crimson)
+                        .scaleEffect(0.95)
+                    Text(viewModel.statusBanner ?? "Reconnecting…")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color.black.opacity(0.78), in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+            } else if !isInPipMode && showBufferingSpinner {
                 ProgressView()
                     .tint(palette.crimson)
                     .scaleEffect(1.5)
@@ -146,10 +204,15 @@ struct PlayerView: View {
                         .padding(.horizontal, 32)
                     HStack(spacing: 12) {
                         Button("Retry") {
-                            if let epKey = viewModel.stream?.episodeKey {
-                                viewModel.loadEpisode(episodeKey: epKey, forceRefreshGate: true)
+                            let resumeMs = progress.positionMs > 0 ? progress.positionMs : nil
+                            if viewModel.stream?.episodeKey != nil {
+                                viewModel.retryCurrentEpisode(resumeOverrideMs: resumeMs)
                             } else {
-                                viewModel.loadEpisode(episodeKey: presentation.episodeKey, forceRefreshGate: true)
+                                viewModel.loadEpisode(
+                                    episodeKey: presentation.episodeKey,
+                                    forceRefreshGate: true,
+                                    resumeOverrideMs: resumeMs
+                                )
                             }
                         }
                         .padding(.horizontal, 20)
@@ -202,12 +265,22 @@ struct PlayerView: View {
             if !isInPipMode && showUpNextOverlay, let nextKey = viewModel.stream?.nextEpisodeKey {
                 upNextOverlay(nextEpisodeKey: nextKey)
             }
+            #if DEBUG
+            if isLivePlaybackTest {
+                let phase = liveTestEndPositionMs != nil ? "ended" : (viewModel.errorMessage != nil ? "error" : (isPlaying ? "playing" : "waiting"))
+                Text("Live playback status")
+                    .font(.system(size: 1))
+                    .opacity(0.02)
+                    .accessibilityIdentifier("ci.live-playback")
+                    .accessibilityValue("phase=\(phase);position=\(liveTestEndPositionMs ?? progress.positionMs);double=\(liveTestSawDoubleSpeed);frame=\(liveTestRenderedFrame);error=\(viewModel.errorMessage ?? "none")")
+            }
+            #endif
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear {
             isCleanedUp = false
-            UIApplication.shared.isIdleTimerDisabled = true
+            updateIdleTimer()
             if isLandscape {
                 OrientationManager.shared.lockLandscape()
             }
@@ -217,16 +290,22 @@ struct PlayerView: View {
             cleanupPlayer()
         }
         .task(id: presentation.episodeKey) {
-            viewModel.loadEpisode(episodeKey: presentation.episodeKey)
+            viewModel.loadEpisode(episodeKey: presentation.episodeKey, resumeOverrideMs: isLivePlaybackTest ? 0 : nil)
         }
-        .onChange(of: viewModel.playbackURL, initial: true) { _, newURL in
+        .onChange(of: "\(viewModel.playbackURL?.absoluteString ?? "")|\(viewModel.proxyReloadNonce)", initial: true) { oldKey, newKey in
             guard !isCleanedUp else { return }
-            if let newURL {
-                if let currentAsset = player.currentItem?.asset as? AVURLAsset, currentAsset.url == newURL {
+            if let newURL = viewModel.playbackURL {
+                let forceReload = oldKey.split(separator: "|", omittingEmptySubsequences: false).last
+                    != newKey.split(separator: "|", omittingEmptySubsequences: false).last
+                if !forceReload,
+                   let currentItem = player.currentItem,
+                   currentItem.status != .failed,
+                   let currentAsset = currentItem.asset as? AVURLAsset,
+                   currentAsset.url == newURL {
                     return
                 }
                 loadIntoAVPlayer(url: newURL)
-            } else {
+            } else if !viewModel.isReconnecting {
                 player.pause()
                 player.removeAllItems()
                 queuedNextEpisodeKey = nil
@@ -235,14 +314,20 @@ struct PlayerView: View {
         .onChange(of: viewModel.preparedNextEpisode?.localURL) { _, _ in
             syncQueuedNextItem(viewModel.preparedNextEpisode)
         }
-        .task(id: "\(viewModel.isLoading)|\(isBuffering)|\(viewModel.isDiskCacheWarm)|\(viewModel.errorMessage != nil)|\(viewModel.playbackURL != nil)") {
-            let needsSpinner = viewModel.errorMessage == nil && (viewModel.isLoading || isBuffering)
+        .onChange(of: isPlaying) { _, _ in
+            updateIdleTimer()
+        }
+        .onChange(of: isBuffering) { _, _ in
+            updateIdleTimer()
+        }
+        .task(id: "\(viewModel.isLoading)|\(isBuffering)|\(viewModel.isDiskCacheWarm)|\(viewModel.errorMessage != nil)|\(viewModel.playbackURL != nil)|\(viewModel.isReconnecting)") {
+            let needsSpinner = viewModel.errorMessage == nil && !viewModel.isReconnecting && (viewModel.isLoading || isBuffering)
             if !needsSpinner {
                 showBufferingSpinner = false
             } else if viewModel.isDiskCacheWarm || viewModel.playbackURL == nil {
                 let delayMs: Int = viewModel.isDiskCacheWarm ? 220 : 180
                 try? await Task.sleep(for: .milliseconds(delayMs))
-                if !Task.isCancelled && viewModel.errorMessage == nil && (viewModel.isLoading || isBuffering) {
+                if !Task.isCancelled && viewModel.errorMessage == nil && !viewModel.isReconnecting && (viewModel.isLoading || isBuffering) {
                     showBufferingSpinner = true
                 }
             } else {
@@ -257,14 +342,56 @@ struct PlayerView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background && !isInPipMode {
-                persistCurrentProgress()
+            guard !isCleanedUp else { return }
+            switch phase {
+            case .background:
+                if !isInPipMode {
+                    wasPlayingBeforeBackground = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    backgroundedAt = Date()
+                    persistCurrentProgress()
+                    player.pause()
+                }
+                viewModel.handleBackgroundEntry(isInPip: isInPipMode)
+            case .active:
+                guard let bgAt = backgroundedAt else { return }
+                let elapsed = Date().timeIntervalSince(bgAt)
+                backgroundedAt = nil
+                let shouldResume = wasPlayingBeforeBackground
+                wasPlayingBeforeBackground = false
+                // A proxy restart may rebuild the item asynchronously. Preserve a user's
+                // paused state until that replacement item becomes ready.
+                foregroundPlaybackIntent = shouldResume
+                let savedPos = pendingSeekTargetMs ?? progress.positionMs
+                Task { @MainActor in
+                    let reloaded = await viewModel.handleForegroundReturn(
+                        currentPositionMs: savedPos,
+                        wasPlaying: shouldResume,
+                        elapsedBackgroundSec: elapsed
+                    )
+                    guard !isCleanedUp else { return }
+                    if !reloaded && viewModel.errorMessage == nil {
+                        if (player.currentItem == nil || player.currentItem?.status == .failed),
+                           let url = viewModel.playbackURL {
+                            loadIntoAVPlayer(url: url)
+                        } else if shouldResume {
+                            foregroundPlaybackIntent = nil
+                            ensureAudioSessionActive()
+                            if player.currentItem?.status == .readyToPlay {
+                                player.playImmediately(atRate: playbackRate)
+                            }
+                        } else {
+                            foregroundPlaybackIntent = nil
+                        }
+                    }
+                }
+            default:
+                break
             }
         }
-        .task(id: hudNonce) {
-            guard hudVisible && isPlaying && !isScrubbing else { return }
+        .task(id: "\(hudNonce)|\(isScrubbing)|\(isSeekInFlight)") {
+            guard hudVisible && isPlaying && !isScrubbing && !isSeekInFlight else { return }
             try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled && isPlaying && !isScrubbing {
+            if !Task.isCancelled && isPlaying && !isScrubbing && !isSeekInFlight {
                 withAnimation { hudVisible = false }
             }
         }
@@ -273,6 +400,7 @@ struct PlayerView: View {
             try? await Task.sleep(for: .milliseconds(900))
             if !Task.isCancelled {
                 seekFeedback = nil
+                accumulatedSeekDeltaSec = 0
             }
         }
         .task(id: showUpNextOverlay) {
@@ -302,9 +430,9 @@ struct PlayerView: View {
                     let w = max(1, geo.size.width)
                     let step = viewModel.settingsStore.doubleTapSeekSeconds
                     if location.x < w * 0.38 {
-                        seekBy(deltaMs: -Int64(step) * 1000, label: "-\(step)s")
+                        seekBy(deltaMs: -Int64(step) * 1000)
                     } else if location.x > w * 0.62 {
-                        seekBy(deltaMs: Int64(step) * 1000, label: "+\(step)s")
+                        seekBy(deltaMs: Int64(step) * 1000)
                     } else {
                         togglePlayPause()
                     }
@@ -322,7 +450,7 @@ struct PlayerView: View {
                 .gesture(
                     DragGesture(minimumDistance: 16)
                         .onChanged { value in
-                            guard !isLocked else { return }
+                            guard !isLocked && !isScrubbing else { return }
                             if activeDragKind == nil {
                                 // Only engage vertical brightness/volume drag when gesture is predominantly vertical
                                 guard abs(value.translation.height) > abs(value.translation.width) else { return }
@@ -395,7 +523,7 @@ struct PlayerView: View {
                 if !isCompactPortrait && viewModel.mirrorState.mirrorCount > 1 {
                     Button {
                         hudNonce += 1
-                        viewModel.cycleMirrorManually(currentPositionMs: progress.positionMs)
+                        viewModel.cycleMirrorManually(currentPositionMs: pendingSeekTargetMs ?? progress.positionMs)
                     } label: {
                         Text(viewModel.mirrorState.displayLabel)
                             .font(.caption2.weight(.bold))
@@ -433,7 +561,7 @@ struct PlayerView: View {
                         if viewModel.mirrorState.mirrorCount > 1 {
                             Button {
                                 hudNonce += 1
-                                viewModel.cycleMirrorManually(currentPositionMs: progress.positionMs)
+                                viewModel.cycleMirrorManually(currentPositionMs: pendingSeekTargetMs ?? progress.positionMs)
                             } label: {
                                 Label("Mirror: \(viewModel.mirrorState.displayLabel)", systemImage: "arrow.triangle.2.circlepath")
                             }
@@ -521,7 +649,7 @@ struct PlayerView: View {
             HStack(spacing: 36) {
                 let step = viewModel.settingsStore.doubleTapSeekSeconds
                 Button {
-                    seekBy(deltaMs: -Int64(step) * 1000, label: "-\(step)s")
+                    seekBy(deltaMs: -Int64(step) * 1000)
                 } label: {
                     Image(systemName: "gobackward")
                         .font(.system(size: 28, weight: .semibold))
@@ -542,7 +670,7 @@ struct PlayerView: View {
                 .accessibilityLabel(isPlaying ? "Pause" : "Play")
 
                 Button {
-                    seekBy(deltaMs: Int64(step) * 1000, label: "+\(step)s")
+                    seekBy(deltaMs: Int64(step) * 1000)
                 } label: {
                     Image(systemName: "goforward")
                         .font(.system(size: 28, weight: .semibold))
@@ -611,7 +739,7 @@ struct PlayerView: View {
                     progress: progress,
                     accentColor: palette.crimson,
                     onSeekCommitted: { targetMs in
-                        seekTo(ms: targetMs)
+                        seekTo(ms: targetMs, exact: false)
                         hudNonce += 1
                     },
                     onScrubbingChanged: { scrubbing in
@@ -698,9 +826,23 @@ struct PlayerView: View {
         activeSkipSegment = nil
         handledSkipTypes.removeAll()
         queuedNextEpisodeKey = nil
+        pendingSeekTargetMs = nil
+        pendingSeekSettleUntil = nil
+        isSeekInFlight = false
+        stallStartedAt = nil
 
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 25
+        item.preferredForwardBufferDuration = preferredCurrentBufferSeconds
+        #if DEBUG
+        if isLivePlaybackTest {
+            item.forwardPlaybackEndTime = CMTime(seconds: 60, preferredTimescale: 600)
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            item.add(output)
+            liveTestVideoOutput = output
+        }
+        #endif
 
         attachItemObservers(to: item, allowResumeSeek: true)
 
@@ -717,20 +859,38 @@ struct PlayerView: View {
                 switch observedItem.status {
                 case .readyToPlay:
                     isBuffering = false
+                    stallStartedAt = nil
                     let durSec = observedItem.duration.seconds
                     let durMs = durSec.isFinite && durSec > 0 ? Int64(durSec * 1000) : viewModel.initialDurationMs
                     if durMs > 0 { progress.durationMs = durMs }
                     if allowResumeSeek && viewModel.initialResumePositionMs > 0 {
-                        let target = CMTime(value: viewModel.initialResumePositionMs, timescale: 1000)
-                        await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                        let targetMs = viewModel.initialResumePositionMs
+                        seekGeneration &+= 1
+                        let resumeSeekGeneration = seekGeneration
+                        pendingSeekTargetMs = targetMs
+                        pendingSeekSettleUntil = Date().addingTimeInterval(2.5)
+                        isSeekInFlight = true
+                        progress.positionMs = targetMs
+                        let target = CMTime(value: targetMs, timescale: 1000)
+                        let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
+                        await player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+                        if resumeSeekGeneration == seekGeneration {
+                            isSeekInFlight = false
+                            pendingSeekSettleUntil = Date().addingTimeInterval(1.2)
+                        }
                     }
                     guard !isCleanedUp, player.currentItem === observedItem else { return }
-                    startAudioSession()
-                    player.playImmediately(atRate: playbackRate)
-                    viewModel.onPlaybackStarted(durationMs: durMs)
+                    let shouldPlay = foregroundPlaybackIntent ?? true
+                    foregroundPlaybackIntent = nil
+                    if shouldPlay {
+                        ensureAudioSessionActive()
+                        player.playImmediately(atRate: playbackRate)
+                        viewModel.onPlaybackStarted(durationMs: durMs)
+                    }
                 case .failed:
                     isBuffering = false
-                    viewModel.onPlaybackError(resumeFromMs: progress.positionMs)
+                    stallStartedAt = nil
+                    viewModel.onPlaybackError(resumeFromMs: pendingSeekTargetMs ?? progress.positionMs)
                 default:
                     break
                 }
@@ -748,6 +908,14 @@ struct PlayerView: View {
             guard let ended = notification.object as? AVPlayerItem else { return }
             Task { @MainActor in
                 guard !isCleanedUp, player.currentItem === ended else { return }
+                #if DEBUG
+                if isLivePlaybackTest {
+                    let seconds = ended.currentTime().seconds
+                    liveTestEndPositionMs = seconds.isFinite ? Int64(seconds * 1000) : progress.positionMs
+                    player.pause()
+                    return
+                }
+                #endif
                 let finalDur = progress.durationMs
                 viewModel.persistProgress(positionMs: finalDur, durationMs: finalDur, forceWatched: true)
                 if viewModel.settingsStore.autoPlayNext && viewModel.stream?.nextEpisodeKey != nil && !isInPipMode {
@@ -756,6 +924,46 @@ struct PlayerView: View {
                     hudVisible = false
                 } else {
                     hudVisible = true
+                }
+            }
+        }
+
+        if let failedEndObserver {
+            NotificationCenter.default.removeObserver(failedEndObserver)
+        }
+        let itemId = ObjectIdentifier(item)
+        failedEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                guard !isCleanedUp,
+                      let current = player.currentItem,
+                      ObjectIdentifier(current) == itemId else { return }
+                isBuffering = false
+                stallStartedAt = nil
+                viewModel.onPlaybackError(resumeFromMs: pendingSeekTargetMs ?? progress.positionMs)
+            }
+        }
+
+        if let stalledObserver {
+            NotificationCenter.default.removeObserver(stalledObserver)
+        }
+        stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                guard !isCleanedUp,
+                      let current = player.currentItem,
+                      ObjectIdentifier(current) == itemId else { return }
+                if stallStartedAt == nil {
+                    stallStartedAt = Date()
+                }
+                if container.networkPolicy.isInHandoffOrOffline {
+                    viewModel.onPlaybackStalled(currentPositionMs: pendingSeekTargetMs ?? progress.positionMs)
                 }
             }
         }
@@ -774,7 +982,7 @@ struct PlayerView: View {
             return
         }
         let nextItem = AVPlayerItem(url: prepared.localURL)
-        nextItem.preferredForwardBufferDuration = 25
+        nextItem.preferredForwardBufferDuration = 15
         if player.canInsert(nextItem, after: current) {
             player.insert(nextItem, after: current)
             queuedNextEpisodeKey = prepared.episodeKey
@@ -785,19 +993,89 @@ struct PlayerView: View {
         guard timeObserverToken == nil else { return }
         pipCoordinator.onPipStateChanged = { active in
             isInPipMode = active
+            container.isPlayerInPip = active
             if active { hudVisible = false }
         }
 
         nowPlaying.bindRemoteCommands(
             skipSeconds: viewModel.settingsStore.doubleTapSeekSeconds,
-            onPlay: { if !isCleanedUp { player.playImmediately(atRate: playbackRate) } },
+            onPlay: {
+                if !isCleanedUp {
+                    ensureAudioSessionActive()
+                    player.playImmediately(atRate: playbackRate)
+                }
+            },
             onPause: { player.pause(); persistCurrentProgress() },
             onToggle: { togglePlayPause() },
             onSeekDelta: { deltaSec in
                 let deltaMs = Int64(deltaSec * 1000)
-                seekBy(deltaMs: deltaMs, label: deltaSec >= 0 ? "+\(Int(deltaSec))s" : "\(Int(deltaSec))s")
+                seekBy(deltaMs: deltaMs)
             }
         )
+
+        audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor in
+                guard !isCleanedUp, let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                switch type {
+                case .began:
+                    wasPlayingBeforeAudioInterruption = isPlaying
+                    player.pause()
+                    persistCurrentProgress()
+                case .ended:
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw ?? 0)
+                    if options.contains(.shouldResume) && wasPlayingBeforeAudioInterruption {
+                        wasPlayingBeforeAudioInterruption = false
+                        ensureAudioSessionActive()
+                        if player.currentItem?.status == .readyToPlay {
+                            player.playImmediately(atRate: playbackRate)
+                        }
+                    } else {
+                        wasPlayingBeforeAudioInterruption = false
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        audioRouteChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { notification in
+            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor in
+                guard !isCleanedUp, let reasonRaw,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
+                if reason == .oldDeviceUnavailable {
+                    player.pause()
+                    persistCurrentProgress()
+                    hudVisible = true
+                }
+            }
+        }
+
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                guard !isCleanedUp else { return }
+                hasAudioSession = false
+                ensureAudioSessionActive()
+                if viewModel.playbackURL != nil {
+                    viewModel.retryCurrentEpisode(resumeOverrideMs: pendingSeekTargetMs ?? progress.positionMs)
+                }
+            }
+        }
 
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { p, _ in
             Task { @MainActor in
@@ -806,11 +1084,16 @@ struct PlayerView: View {
                 case .playing:
                     isPlaying = true
                     isBuffering = false
+                    stallStartedAt = nil
                     hudNonce += 1
                 case .paused:
                     isPlaying = false
+                    stallStartedAt = nil
                 case .waitingToPlayAtSpecifiedRate:
                     isBuffering = true
+                    if stallStartedAt == nil {
+                        stallStartedAt = Date()
+                    }
                 @unknown default:
                     break
                 }
@@ -823,27 +1106,83 @@ struct PlayerView: View {
                 guard !isCleanedUp, player.currentItem != nil else { return }
                 let posSec = cmTime.seconds
                 let posMs = posSec.isFinite && posSec >= 0 ? Int64(posSec * 1000) : 0
-                progress.positionMs = posMs
+                #if DEBUG
+                if isLivePlaybackTest {
+                    if abs(player.rate - 2.0) < 0.01 { liveTestSawDoubleSpeed = true }
+                    if let output = liveTestVideoOutput, output.hasNewPixelBuffer(forItemTime: cmTime),
+                       output.copyPixelBuffer(forItemTime: cmTime, itemTimeForDisplay: nil) != nil {
+                        liveTestRenderedFrame = true
+                    }
+                }
+                #endif
+
+                // Anti-snapback guard: never overwrite user's active drag or unsettled seek target
+                if !isScrubbing {
+                    if let target = pendingSeekTargetMs {
+                        let now = Date()
+                        let settleDeadline = pendingSeekSettleUntil ?? .distantPast
+                        let arrived = abs(posMs - target) <= 2_500
+                        let settled = !isSeekInFlight && (arrived || (!isBuffering && now >= settleDeadline) || now >= settleDeadline.addingTimeInterval(6.0))
+                        if settled {
+                            pendingSeekTargetMs = nil
+                            pendingSeekSettleUntil = nil
+                            progress.positionMs = posMs
+                        } else {
+                            progress.positionMs = target
+                        }
+                    } else {
+                        progress.positionMs = posMs
+                    }
+                }
 
                 if let item = player.currentItem {
                     let durSec = item.duration.seconds
                     if durSec.isFinite && durSec > 0 {
                         progress.durationMs = Int64(durSec * 1000)
                     }
-                    if let range = item.loadedTimeRanges.first?.timeRangeValue {
+                    // Select the loadedTimeRange containing currentTime for accurate post-seek buffer display
+                    let refSec = Double(progress.positionMs) / 1000.0
+                    let ranges = item.loadedTimeRanges.map(\.timeRangeValue)
+                    let matchingRange = ranges.first { range in
+                        let start = CMTimeGetSeconds(range.start)
+                        let end = CMTimeGetSeconds(CMTimeAdd(range.start, range.duration))
+                        return start.isFinite && end.isFinite && refSec >= (start - 0.5) && refSec <= (end + 0.5)
+                    }
+                    if let range = matchingRange {
                         let endSec = CMTimeGetSeconds(CMTimeAdd(range.start, range.duration))
                         if endSec.isFinite && endSec >= 0 {
                             progress.bufferedMs = Int64(endSec * 1000)
                         }
+                    } else {
+                        progress.bufferedMs = progress.positionMs
                     }
                 }
 
-                viewModel.onPlayheadTick(positionMs: progress.positionMs, durationMs: progress.durationMs)
-                if isPlaying && (progress.bufferedMs - progress.positionMs) >= 15_000 {
+                // 10s continuous-stall watchdog
+                if player.timeControlStatus == .waitingToPlayAtSpecifiedRate &&
+                    !viewModel.isLoading &&
+                    viewModel.errorMessage == nil &&
+                    !viewModel.isReconnecting &&
+                    !isScrubbing {
+                    if let started = stallStartedAt {
+                        if Date().timeIntervalSince(started) >= 10.0 {
+                            stallStartedAt = nil
+                            viewModel.onPlaybackStalled(currentPositionMs: pendingSeekTargetMs ?? progress.positionMs)
+                        }
+                    } else {
+                        stallStartedAt = Date()
+                    }
+                } else {
+                    stallStartedAt = nil
+                }
+
+                let effectivePos = pendingSeekTargetMs ?? progress.positionMs
+                viewModel.onPlayheadTick(positionMs: effectivePos, durationMs: progress.durationMs)
+                if isPlaying && (progress.bufferedMs - effectivePos) >= 15_000 {
                     viewModel.onPlaybackHealthyBufferAhead()
                 }
                 activeSkipSegment = SkipPromptLogic.resolveActiveSegment(
-                    positionMs: progress.positionMs,
+                    positionMs: effectivePos,
                     durationMs: progress.durationMs,
                     skipTimes: viewModel.skipTimes,
                     skipTimesResolved: viewModel.skipTimesResolved,
@@ -855,15 +1194,15 @@ struct PlayerView: View {
                 nowPlaying.updateMetadata(
                     title: viewModel.animeTitle,
                     episodeLabel: viewModel.stream?.episodeLabel ?? "",
-                    positionSec: Double(progress.positionMs) / 1000.0,
+                    positionSec: Double(effectivePos) / 1000.0,
                     durationSec: Double(progress.durationMs) / 1000.0,
                     playbackRate: player.rate
                 )
 
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-                if nowMs - lastPersistedAtMs >= 15_000 && progress.durationMs > 0 {
+                if !isScrubbing && !isSeekInFlight && nowMs - lastPersistedAtMs >= 15_000 && progress.durationMs > 0 {
                     lastPersistedAtMs = nowMs
-                    viewModel.persistProgress(positionMs: progress.positionMs, durationMs: progress.durationMs)
+                    viewModel.persistProgress(positionMs: effectivePos, durationMs: progress.durationMs)
                 }
             }
         }
@@ -876,42 +1215,82 @@ struct PlayerView: View {
             persistCurrentProgress()
             hudVisible = true
         } else {
+            ensureAudioSessionActive()
             player.playImmediately(atRate: playbackRate)
             hudNonce += 1
         }
     }
 
-    private func seekBy(deltaMs: Int64, label: String) {
-        let target = max(0, min(progress.durationMs > 0 ? progress.durationMs : Int64.max, progress.positionMs + deltaMs))
-        seekTo(ms: target)
-        seekFeedback = label
+    private func seekBy(deltaMs: Int64, label: String? = nil) {
+        let base = pendingSeekTargetMs ?? progress.positionMs
+        let maxDur = progress.durationMs > 0 ? progress.durationMs : Int64.max
+        let target = max(0, min(maxDur, base + deltaMs))
+
+        let deltaSec = Int(deltaMs / 1000)
+        if let label {
+            accumulatedSeekDeltaSec = 0
+            seekFeedback = label
+        } else {
+            if seekFeedback != nil && ((accumulatedSeekDeltaSec >= 0 && deltaSec >= 0) || (accumulatedSeekDeltaSec <= 0 && deltaSec <= 0)) {
+                accumulatedSeekDeltaSec += deltaSec
+            } else {
+                accumulatedSeekDeltaSec = deltaSec
+            }
+            seekFeedback = accumulatedSeekDeltaSec >= 0 ? "+\(accumulatedSeekDeltaSec)s" : "\(accumulatedSeekDeltaSec)s"
+        }
         seekFeedbackNonce += 1
+        seekTo(ms: target, exact: false)
     }
 
-    private func seekTo(ms: Int64) {
+    private func seekTo(ms: Int64, exact: Bool = false) {
         guard !isCleanedUp, player.currentItem != nil else { return }
-        let clamped = max(0, ms)
+        let clamped = max(0, progress.durationMs > 0 ? min(progress.durationMs, ms) : ms)
+        seekGeneration &+= 1
+        let gen = seekGeneration
+
+        pendingSeekTargetMs = clamped
+        pendingSeekSettleUntil = Date().addingTimeInterval(2.5)
         progress.positionMs = clamped
-        let cm = CMTime(value: clamped, timescale: 1000)
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        isSeekInFlight = true
+        stallStartedAt = nil
+
+        // Wake StreamingChunkBooster immediately for 0 ms target byte prefetch
         viewModel.onPlayheadTick(positionMs: clamped, durationMs: progress.durationMs)
-        nowPlaying.updateMetadata(
-            title: viewModel.animeTitle,
-            episodeLabel: viewModel.stream?.episodeLabel ?? "",
-            positionSec: Double(clamped) / 1000,
-            durationSec: Double(progress.durationMs) / 1000,
-            playbackRate: player.rate,
-            force: true
-        )
-        persistCurrentProgress()
+
+        let cm = CMTime(value: clamped, timescale: 1000)
+        let tol: CMTime = exact ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
+        Task { @MainActor in
+            _ = await player.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol)
+            guard !isCleanedUp, gen == seekGeneration else { return }
+            isSeekInFlight = false
+            pendingSeekSettleUntil = Date().addingTimeInterval(1.2)
+        }
+
+        // Debounce SQLite persistence & NowPlaying metadata updates so rapid seeks never hitch
+        debouncedPersistTask?.cancel()
+        debouncedPersistTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, !isCleanedUp else { return }
+            let targetPos = pendingSeekTargetMs ?? progress.positionMs
+            nowPlaying.updateMetadata(
+                title: viewModel.animeTitle,
+                episodeLabel: viewModel.stream?.episodeLabel ?? "",
+                positionSec: Double(targetPos) / 1000.0,
+                durationSec: Double(progress.durationMs) / 1000.0,
+                playbackRate: player.rate,
+                force: true
+            )
+            persistCurrentProgress()
+        }
     }
 
     private func executeSkip(segment: SkipSegment) {
         handledSkipTypes.insert(segment.type)
         activeSkipSegment = nil
+        let currentPos = pendingSeekTargetMs ?? progress.positionMs
         let action = SkipPromptLogic.resolveSkipAction(
             segment: segment,
-            currentPositionMs: progress.positionMs,
+            currentPositionMs: currentPos,
             durationMs: progress.durationMs,
             fallbackSkipSeconds: viewModel.settingsStore.skipOpSeconds,
             hasNextEpisode: viewModel.stream?.nextEpisodeKey != nil
@@ -920,9 +1299,10 @@ struct PlayerView: View {
             viewModel.persistProgress(positionMs: progress.durationMs, durationMs: progress.durationMs, forceWatched: true)
             switchToEpisode(nextKey)
         } else {
-            seekTo(ms: action.targetPositionMs)
+            accumulatedSeekDeltaSec = 0
             seekFeedback = action.feedbackLabel
             seekFeedbackNonce += 1
+            seekTo(ms: action.targetPositionMs, exact: true)
         }
     }
 
@@ -939,9 +1319,16 @@ struct PlayerView: View {
 
     private func switchToEpisode(_ nextEpisodeKey: String) {
         persistCurrentProgress()
+        debouncedPersistTask?.cancel()
+        debouncedPersistTask = nil
         showUpNextOverlay = false
         activeSkipSegment = nil
         handledSkipTypes.removeAll()
+        pendingSeekTargetMs = nil
+        pendingSeekSettleUntil = nil
+        isSeekInFlight = false
+        accumulatedSeekDeltaSec = 0
+        stallStartedAt = nil
         progress.positionMs = 0
         progress.durationMs = 0
         progress.bufferedMs = 0
@@ -954,13 +1341,14 @@ struct PlayerView: View {
             queuedNextEpisodeKey = nil
             player.advanceToNextItem()
             if let nextItem = player.currentItem {
+                nextItem.preferredForwardBufferDuration = preferredCurrentBufferSeconds
                 attachItemObservers(to: nextItem, allowResumeSeek: false)
                 if nextItem.status == .readyToPlay {
                     isBuffering = false
                     let durSec = nextItem.duration.seconds
                     let durMs = durSec.isFinite && durSec > 0 ? Int64(durSec * 1000) : promoted.durationMs
                     if durMs > 0 { progress.durationMs = durMs }
-                    startAudioSession()
+                    ensureAudioSessionActive()
                     player.playImmediately(atRate: playbackRate)
                     viewModel.onPlaybackStarted(durationMs: durMs)
                 } else {
@@ -986,9 +1374,14 @@ struct PlayerView: View {
 
     private func persistCurrentProgress() {
         if progress.durationMs > 0 {
+            let pos = pendingSeekTargetMs ?? progress.positionMs
             lastPersistedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-            viewModel.persistProgress(positionMs: progress.positionMs, durationMs: progress.durationMs)
+            viewModel.persistProgress(positionMs: pos, durationMs: progress.durationMs)
         }
+    }
+
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = !isCleanedUp && (isPlaying || isBuffering)
     }
 
     private func exitPlayer() {
@@ -999,8 +1392,15 @@ struct PlayerView: View {
     private func cleanupPlayer() {
         guard !isCleanedUp else { return }
         isCleanedUp = true
+        container.isPlayerInPip = false
         unlockHintTask?.cancel()
         unlockHintTask = nil
+        debouncedPersistTask?.cancel()
+        debouncedPersistTask = nil
+        pendingSeekTargetMs = nil
+        pendingSeekSettleUntil = nil
+        isSeekInFlight = false
+        stallStartedAt = nil
         persistCurrentProgress()
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
@@ -1013,6 +1413,26 @@ struct PlayerView: View {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
+        }
+        if let failedEndObserver {
+            NotificationCenter.default.removeObserver(failedEndObserver)
+            self.failedEndObserver = nil
+        }
+        if let stalledObserver {
+            NotificationCenter.default.removeObserver(stalledObserver)
+            self.stalledObserver = nil
+        }
+        if let audioInterruptionObserver {
+            NotificationCenter.default.removeObserver(audioInterruptionObserver)
+            self.audioInterruptionObserver = nil
+        }
+        if let audioRouteChangeObserver {
+            NotificationCenter.default.removeObserver(audioRouteChangeObserver)
+            self.audioRouteChangeObserver = nil
+        }
+        if let mediaResetObserver {
+            NotificationCenter.default.removeObserver(mediaResetObserver)
+            self.mediaResetObserver = nil
         }
         player.pause()
         player.removeAllItems()
@@ -1029,8 +1449,7 @@ struct PlayerView: View {
         OrientationManager.shared.unlockAll()
     }
 
-    private func startAudioSession() {
-        guard !hasAudioSession else { return }
+    private func ensureAudioSessionActive() {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])

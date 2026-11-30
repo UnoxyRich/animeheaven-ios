@@ -14,6 +14,7 @@ final class AnimeHeavenAppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct AnimeHeavenApp: App {
     @UIApplicationDelegateAdaptor(AnimeHeavenAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @State private var container: AppContainer?
     @State private var startupError: String?
 
@@ -27,6 +28,9 @@ struct AnimeHeavenApp: App {
                     .preferredColorScheme(palette.isLight ? .light : .dark)
                     .tint(palette.crimson)
                     .onAppear { container.warmUpOnStartup() }
+                    .onChange(of: scenePhase) { _, newPhase in
+                        container.handleScenePhase(newPhase)
+                    }
                     .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                         container.handleMemoryWarning()
                     }

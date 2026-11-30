@@ -19,17 +19,25 @@ public final class AppContainer {
     private let cachesDir: URL
     private let appSupportDir: URL
 
+    public var isPlayerInPip: Bool = false
+
+    public lazy var networkPolicy: NetworkPolicy = {
+        let store = self.settingsStore
+        return NetworkPolicy(
+            preloadModeProvider: { store.currentPreloadModeNonisolated() },
+            allowLargeCellularBufferProvider: { store.currentAllowLargeCellularBufferNonisolated() }
+        )
+    }()
+
     public lazy var client: AnimeHeavenClient = {
-        AnimeHeavenClient(session: AnimeHeavenClient.makeDefaultSession(cacheDirectory: cachesDir))
+        AnimeHeavenClient(
+            session: AnimeHeavenClient.makeDefaultSession(cacheDirectory: cachesDir),
+            networkPolicy: networkPolicy
+        )
     }()
 
     public let database: SQLiteDatabase
     private nonisolated static let logger = Logger(subsystem: "me.animeheaven.ios", category: "Storage")
-
-    public lazy var networkPolicy: NetworkPolicy = {
-        let store = self.settingsStore
-        return NetworkPolicy(preloadModeProvider: { store.currentPreloadModeNonisolated() })
-    }()
 
     lazy var multilingualSearchResolver: MultilingualSearchResolver = {
         MultilingualSearchResolver(database: database)
@@ -37,12 +45,14 @@ public final class AppContainer {
 
     public lazy var repository: AnimeHeavenRepository = {
         let store = self.settingsStore
+        let policy = self.networkPolicy
         return AnimeHeavenRepository(
             client: client,
             database: database,
             snapshotDirectory: appSupportDir,
             multilingualResolver: multilingualSearchResolver,
-            multilingualSearchEnabled: { store.currentMultilingualSearchEnabledNonisolated() }
+            multilingualSearchEnabled: { store.currentMultilingualSearchEnabledNonisolated() },
+            networkGenerationProvider: { policy.currentGeneration }
         )
     }()
 
@@ -62,13 +72,17 @@ public final class AppContainer {
 
     public lazy var diskChunkCache: DiskChunkCache = {
         let videoDir = cachesDir.appendingPathComponent("video_cache", isDirectory: true)
-        return DiskChunkCache(rootDirectory: videoDir)
+        return DiskChunkCache(
+            rootDirectory: videoDir,
+            initialLimit: settingsStore.currentVideoCacheLimitNonisolated()
+        )
     }()
 
     public lazy var chunkBooster: StreamingChunkBooster = {
         StreamingChunkBooster(
             diskCache: diskChunkCache,
-            mirrorHealthTracker: mirrorHealthTracker
+            mirrorHealthTracker: mirrorHealthTracker,
+            networkPolicy: networkPolicy
         )
     }()
 
@@ -80,11 +94,26 @@ public final class AppContainer {
         let imgDir = cachesDir.appendingPathComponent("image_cache", isDirectory: true)
         return ImageCacheManager(diskDirectory: imgDir)
     }()
-    lazy var homeViewModel = HomeViewModel(repository: repository, settingsStore: settingsStore, preloader: preloader)
-    lazy var newViewModel = CatalogViewModel(kind: .newReleases, repository: repository,
-        settingsStore: settingsStore, preloader: preloader)
-    lazy var popularViewModel = CatalogViewModel(kind: .popular, repository: repository,
-        settingsStore: settingsStore, preloader: preloader)
+    lazy var homeViewModel = HomeViewModel(
+        repository: repository,
+        settingsStore: settingsStore,
+        preloader: preloader,
+        networkPolicy: networkPolicy
+    )
+    lazy var newViewModel = CatalogViewModel(
+        kind: .newReleases,
+        repository: repository,
+        settingsStore: settingsStore,
+        preloader: preloader,
+        networkPolicy: networkPolicy
+    )
+    lazy var popularViewModel = CatalogViewModel(
+        kind: .popular,
+        repository: repository,
+        settingsStore: settingsStore,
+        preloader: preloader,
+        networkPolicy: networkPolicy
+    )
     lazy var bookmarksViewModel = BookmarksViewModel(repository: repository, preloader: preloader)
     private var hasStartedWarmup = false
     private var networkObserverTask: Task<Void, Never>?
@@ -145,22 +174,52 @@ public final class AppContainer {
         let booster = self.chunkBooster
         let proxy = self.proxyServer
         let policy = self.networkPolicy
-        let images = imageCacheManager
-        let artwork = artworkResolver
+        let images = self.imageCacheManager
+        let artwork = self.artworkResolver
+        let skip = self.skipTimesClient
+        let multilingual = self.multilingualSearchResolver
+        let store = self.artworkStore
 
         networkObserverTask?.cancel()
         networkObserverTask = Task.detached(priority: .utility) {
-            for await isUnmetered in policy.observeUnmeteredTransitions() {
+            for await transition in policy.observeNetworkTransitions() {
                 if Task.isCancelled { break }
-                if isUnmetered {
-                    await preloader.onUnmeteredNetworkAvailable()
+                if transition.routeChanged || transition.cameOnline {
+                    client.flushConnections()
+                    await images.flushConnections()
+                    await skip.flushConnections()
+                    await artwork.flushConnections()
+                    await multilingual.flushConnections()
+                    await proxy.flushUpstreamConnections()
+                    await repository.onNetworkRouteChanged()
+                    tracker.clearTransientCooldowns()
+                    await booster.onNetworkRouteChanged()
+
+                    if transition.snapshot.isConnected {
+                        let learnedHosts = tracker.topHealthyHosts(limit: 3).map { "https://\($0)" }
+                        client.preconnectHosts([AnimeHeavenClient.baseURL] + learnedHosts)
+                    }
+                    if transition.cameOnline {
+                        await MainActor.run {
+                            store.didReconnect()
+                        }
+                    }
                 }
+                await preloader.onNetworkTransition(transition)
             }
         }
 
         Task.detached(priority: .utility) {
             await booster.setVideoIndexPersistence { index in
                 await repository.saveEpisodeVideoIndex(index)
+            }
+            await booster.setMirrorsRefreshHandler { episodeKey in
+                guard let fresh = try? await repository.resolveEpisodeStream(
+                    episodeKey: episodeKey,
+                    animeId: nil,
+                    forceRefresh: true
+                ), !fresh.videoSources.isEmpty else { return nil }
+                return tracker.rankMirrors(fresh.videoSources)
             }
 
             async let imageWarmup: Void = images.warmUp()
@@ -208,18 +267,54 @@ public final class AppContainer {
         }
     }
 
+    public func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            guard !isPlayerInPip else { return }
+            let preloader = self.preloader
+            Task.detached(priority: .utility) {
+                await preloader.pauseForBackground()
+            }
+        case .active:
+            let preloader = self.preloader
+            let proxy = self.proxyServer
+            let client = self.client
+            let policy = self.networkPolicy
+            let tracker = self.mirrorHealthTracker
+            Task.detached(priority: .utility) {
+                await preloader.resumeAfterBackground()
+                _ = try? await proxy.ensureHealthy()
+                if policy.isConnected {
+                    let learnedHosts = tracker.topHealthyHosts(limit: 3).map { "https://\($0)" }
+                    client.preconnectHosts([AnimeHeavenClient.baseURL] + learnedHosts)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    public func updateVideoCacheLimit(_ limit: VideoCacheLimit) async {
+        settingsStore.videoCacheLimit = limit
+        await diskChunkCache.updateCacheLimit(limit)
+    }
+
     public func handleMemoryWarning() {
         let repo = self.repository
         let skip = self.skipTimesClient
         let img = self.imageCacheManager
-        let artwork = artworkResolver
-        let multilingual = multilingualSearchResolver
+        let artwork = self.artworkResolver
+        let multilingual = self.multilingualSearchResolver
+        let booster = self.chunkBooster
+        let preloader = self.preloader
         Task.detached(priority: .utility) {
             await img.clearMemoryCache()
             await artwork.trimMemory()
             await multilingual.trimMemory()
             await repo.trimMemory(aggressive: true)
             await skip.trimMemory()
+            await booster.trimMemory()
+            await preloader.pauseForBackground()
         }
     }
 
@@ -234,6 +329,7 @@ public final class AppContainer {
         public let webBytes: Int64
         public let imageBytes: Int64
         public let videoBytes: Int64
+        public let videoMaxBytes: Int64
 
         public var totalBytes: Int64 { webBytes + imageBytes + videoBytes }
     }
@@ -242,7 +338,14 @@ public final class AppContainer {
         async let web = repository.webCacheStats()
         async let img = imageCacheManager.diskSizeBytes()
         async let vid = diskChunkCache.totalSizeBytes()
-        let (w, i, v) = await (web, img, vid)
-        return CacheStorageSummary(webPages: w.pages, webBytes: w.bytes, imageBytes: i, videoBytes: v)
+        async let vidMax = diskChunkCache.currentMaxCacheBytes()
+        let (w, i, v, m) = await (web, img, vid, vidMax)
+        return CacheStorageSummary(
+            webPages: w.pages,
+            webBytes: w.bytes,
+            imageBytes: i,
+            videoBytes: v,
+            videoMaxBytes: m
+        )
     }
 }

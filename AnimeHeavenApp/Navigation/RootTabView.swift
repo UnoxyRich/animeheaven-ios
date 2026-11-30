@@ -42,6 +42,9 @@ struct RootTabView: View {
     @State private var bookmarksPath = NavigationPath()
     @State private var activePlayer: PlayerPresentation?
     @State private var isResolvingRandom = false
+    #if DEBUG
+    @State private var liveTestError: String?
+    #endif
 
     private var homeVM: HomeViewModel { container.homeViewModel }
     private var newVM: CatalogViewModel { container.newViewModel }
@@ -157,6 +160,11 @@ struct RootTabView: View {
                     .foregroundStyle(palette.textPrimary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            #if DEBUG
+            if let liveTestError {
+                Text(liveTestError).accessibilityIdentifier("ci.live-playback-error")
+            }
+            #endif
         }
         .fullScreenCover(item: $activePlayer) { presentation in
             PlayerView(
@@ -166,6 +174,25 @@ struct RootTabView: View {
             )
             .environment(\.ahPalette, palette)
         }
+        #if DEBUG
+        .task {
+            guard ProcessInfo.processInfo.arguments.contains("-UITestLivePlayback") else { return }
+            do {
+                let detail = try await container.repository.getAnimeDetail(animeId: "bzr2a", forceRefresh: true).detail
+                guard detail.title == "Gushing over Magical Girls",
+                      let episode = detail.episodes.first(where: { $0.numberLabel.trimmingCharacters(in: .whitespacesAndNewlines) == "1" }) else {
+                    liveTestError = "The live show or episode 1 could not be resolved"
+                    return
+                }
+                activePlayer = PlayerPresentation(
+                    episodeKey: episode.key, animeId: detail.id, animeTitle: detail.title,
+                    coverUrl: detail.landscapeCoverUrl ?? detail.posterUrl
+                )
+            } catch {
+                liveTestError = "Live episode lookup failed: \(error.localizedDescription)"
+            }
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -192,7 +219,8 @@ struct RootTabView: View {
                     kind: .seasonal(path: path, label: label),
                     repository: container.repository,
                     settingsStore: container.settingsStore,
-                    preloader: container.preloader
+                    preloader: container.preloader,
+                    networkPolicy: container.networkPolicy
                 ),
                 imageCache: container.imageCacheManager,
                 isRootTab: false,
@@ -209,7 +237,8 @@ struct RootTabView: View {
                     kind: .tag(tag),
                     repository: container.repository,
                     settingsStore: container.settingsStore,
-                    preloader: container.preloader
+                    preloader: container.preloader,
+                    networkPolicy: container.networkPolicy
                 ),
                 imageCache: container.imageCacheManager,
                 isRootTab: false,

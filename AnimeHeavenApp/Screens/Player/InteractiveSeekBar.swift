@@ -26,12 +26,15 @@ struct InteractiveSeekBar: View {
             ? dragFraction
             : min(1.0, max(0.0, Double(progress.positionMs) / Double(dur)))
         let bufferedFraction = min(1.0, max(0.0, Double(progress.bufferedMs) / Double(dur)))
-        let displayPosMs = isDragging ? Int64(dragFraction * Double(dur)) : progress.positionMs
+        let displayPosMs = isDragging ? Int64((dragFraction * Double(progress.durationMs)).rounded()) : progress.positionMs
 
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
-                ZStack {
+                let thumbRadius: CGFloat = isDragging ? 9.5 : 6.5
+                let clampedThumbX = min(max(thumbRadius, width * playedFraction), max(thumbRadius, width - thumbRadius))
+
+                ZStack(alignment: .center) {
                     Canvas { ctx, size in
                         let trackHeight: CGFloat = isDragging ? 6 : 4
                         let centerY = size.height / 2
@@ -53,21 +56,36 @@ struct InteractiveSeekBar: View {
                             ctx.fill(Path(roundedRect: playRect, cornerSize: corner), with: .color(accentColor))
                         }
 
-                        let thumbRadius: CGFloat = isDragging ? 9 : 6.5
-                        let thumbX = min(max(thumbRadius, playW), size.width - thumbRadius)
+                        let tx = min(max(thumbRadius, playW), max(thumbRadius, size.width - thumbRadius))
                         let thumbRect = CGRect(
-                            x: thumbX - thumbRadius,
+                            x: tx - thumbRadius,
                             y: centerY - thumbRadius,
                             width: thumbRadius * 2,
                             height: thumbRadius * 2
                         )
                         ctx.fill(Path(ellipseIn: thumbRect), with: .color(.white))
                     }
+
+                    if isDragging && progress.durationMs > 0 {
+                        let pillHalfWidth: CGFloat = 34
+                        let pillX = min(max(pillHalfWidth, clampedThumbX), max(pillHalfWidth, width - pillHalfWidth))
+                        Text(DurationFormatter.format(ms: displayPosMs))
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.84), in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.75))
+                            .fixedSize()
+                            .position(x: pillX, y: -6)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .onChanged { value in
+                            guard progress.durationMs > 0 else { return }
                             if !isDragging {
                                 isDragging = true
                                 onScrubbingChanged(true)
@@ -75,15 +93,24 @@ struct InteractiveSeekBar: View {
                             dragFraction = min(1.0, max(0.0, value.location.x / width))
                         }
                         .onEnded { value in
+                            guard progress.durationMs > 0 else {
+                                if isDragging {
+                                    isDragging = false
+                                    onScrubbingChanged(false)
+                                }
+                                return
+                            }
                             let finalFrac = min(1.0, max(0.0, value.location.x / width))
-                            let targetMs = Int64(finalFrac * Double(progress.durationMs))
+                            let targetMs = Int64((finalFrac * Double(progress.durationMs)).rounded())
+                            // Commit FIRST so PlayerView synchronously updates progress.positionMs &
+                            // pendingSeekTargetMs BEFORE isDragging flips false (prevents 1-frame snap-back).
+                            onSeekCommitted(targetMs)
                             isDragging = false
                             onScrubbingChanged(false)
-                            onSeekCommitted(targetMs)
                         }
                 )
             }
-            .frame(height: 28)
+            .frame(height: 44)
 
             HStack {
                 Text(DurationFormatter.format(ms: displayPosMs))

@@ -46,18 +46,38 @@ public final class AnimeHeavenClient: Sendable {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 " +
         "(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
+    private static let maxTransientAttempts = 3
+    private static let retryBackoffMs: [Int] = [250, 700, 1500]
+    private static let retryableHttpCodes: Set<Int> = [408, 429, 502, 503, 504]
+    private static let transientURLErrorCodes: Set<URLError.Code> = [
+        .networkConnectionLost,
+        .notConnectedToInternet,
+        .timedOut,
+        .dnsLookupFailed,
+        .cannotFindHost,
+        .cannotConnectToHost,
+        .dataNotAllowed,
+        .secureConnectionFailed,
+        .cannotLoadFromNetwork
+    ]
+
     public let session: URLSession
     private let noRedirectSession: URLSession
+    private let networkPolicy: NetworkPolicy?
     private let siteRedirectDelegate = SiteRedirectDelegate()
 
-    public init(session: URLSession? = nil) {
+    public init(session: URLSession? = nil, networkPolicy: NetworkPolicy? = nil) {
         let configured = session ?? Self.makeDefaultSession()
         self.session = configured
+        self.networkPolicy = networkPolicy
         let delegate = NoRedirectDelegate()
 
         let noRedirectConfig = URLSessionConfiguration.ephemeral
-        noRedirectConfig.timeoutIntervalForRequest = 8
-        noRedirectConfig.timeoutIntervalForResource = 12
+        noRedirectConfig.timeoutIntervalForRequest = 12
+        noRedirectConfig.timeoutIntervalForResource = 28
+        noRedirectConfig.waitsForConnectivity = true
+        noRedirectConfig.allowsExpensiveNetworkAccess = true
+        noRedirectConfig.allowsConstrainedNetworkAccess = true
         noRedirectConfig.httpAdditionalHeaders = ["User-Agent": Self.userAgent]
         self.noRedirectSession = URLSession(
             configuration: noRedirectConfig,
@@ -80,10 +100,12 @@ public final class AnimeHeavenClient: Sendable {
 
     public static func makeDefaultSession(cacheDirectory: URL? = nil) -> URLSession {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 18
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 28
         config.httpMaximumConnectionsPerHost = 12
-        config.waitsForConnectivity = false
+        config.waitsForConnectivity = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpAdditionalHeaders = [
@@ -106,6 +128,11 @@ public final class AnimeHeavenClient: Sendable {
         return URLSession(configuration: config)
     }
 
+    public func flushConnections() {
+        session.flush {}
+        noRedirectSession.flush {}
+    }
+
     public func fetchHtml(relativePath: String) async throws -> String {
         guard let url = URL(string: relativePath, relativeTo: URL(string: "\(Self.baseURL)/"))?.absoluteURL,
               Self.isSiteURL(url) else {
@@ -118,7 +145,7 @@ public final class AnimeHeavenClient: Sendable {
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             forHTTPHeaderField: "Accept"
         )
-        return try await executeForString(request)
+        return try await executeForString(request, isGate: false)
     }
 
     public func fetchFastSearch(query: String) async throws -> String {
@@ -131,7 +158,7 @@ public final class AnimeHeavenClient: Sendable {
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("\(Self.baseURL)/", forHTTPHeaderField: "Referer")
         request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-        return try await executeForString(request)
+        return try await executeForString(request, isGate: false)
     }
 
     public func fetchRandomAnimeId() async throws -> String {
@@ -142,23 +169,42 @@ public final class AnimeHeavenClient: Sendable {
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("\(Self.baseURL)/", forHTTPHeaderField: "Referer")
 
-        if let (_, resp) = try? await noRedirectSession.data(for: request),
-           let http = resp as? HTTPURLResponse,
-           let location = http.value(forHTTPHeaderField: "Location"),
-           let destination = URL(string: location, relativeTo: url)?.absoluteURL, Self.isSiteURL(destination),
-           let fromLocation = AnimeHeavenParser.extractAnimeId(destination.absoluteString),
-           !fromLocation.isEmpty {
-            return fromLocation
-        }
+        var lastError: Error?
+        for attempt in 0..<Self.maxTransientAttempts {
+            try Task.checkCancellation()
+            await waitIfOfflineBeforeRequest(isGate: false)
+            try Task.checkCancellation()
 
-        try Task.checkCancellation()
-        let (_, resp) = try await session.data(for: request, delegate: siteRedirectDelegate)
-        if let finalURL = resp.url?.absoluteString,
-           let fromFinal = AnimeHeavenParser.extractAnimeId(finalURL),
-           !fromFinal.isEmpty {
-            return fromFinal
+            if let (_, resp) = try? await noRedirectSession.data(for: request),
+               let http = resp as? HTTPURLResponse,
+               let location = http.value(forHTTPHeaderField: "Location"),
+               let destination = URL(string: location, relativeTo: url)?.absoluteURL, Self.isSiteURL(destination),
+               let fromLocation = AnimeHeavenParser.extractAnimeId(destination.absoluteString),
+               !fromLocation.isEmpty {
+                return fromLocation
+            }
+
+            try Task.checkCancellation()
+            do {
+                let (_, resp) = try await session.data(for: request, delegate: siteRedirectDelegate)
+                if let http = resp as? HTTPURLResponse, Self.retryableHttpCodes.contains(http.statusCode) {
+                    throw AnimeHeavenClientError.httpError(statusCode: http.statusCode, url: url.absoluteString)
+                }
+                if let finalURL = resp.url?.absoluteString,
+                   let fromFinal = AnimeHeavenParser.extractAnimeId(finalURL),
+                   !fromFinal.isEmpty {
+                    return fromFinal
+                }
+                throw AnimeHeavenClientError.unableToResolveRandomId
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                lastError = error
+                let isLast = attempt >= Self.maxTransientAttempts - 1
+                guard !isLast, Self.isTransientError(error) else { throw error }
+                await backoffBeforeRetry(attempt: attempt, isGate: false)
+            }
         }
-        throw AnimeHeavenClientError.unableToResolveRandomId
+        throw lastError ?? AnimeHeavenClientError.unableToResolveRandomId
     }
 
     public func fetchGateHtml(episodeKey: String, animeId: String?) async throws -> String {
@@ -184,7 +230,7 @@ public final class AnimeHeavenClient: Sendable {
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             forHTTPHeaderField: "Accept"
         )
-        return try await executeForString(request)
+        return try await executeForString(request, isGate: true)
     }
 
     public func preconnectHosts(_ urls: [String] = [AnimeHeavenClient.baseURL]) {
@@ -200,19 +246,75 @@ public final class AnimeHeavenClient: Sendable {
         }
     }
 
-    private func executeForString(_ request: URLRequest) async throws -> String {
-        let (data, response) = try await session.data(for: request, delegate: siteRedirectDelegate)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw AnimeHeavenClientError.httpError(
-                statusCode: http.statusCode,
-                url: request.url?.absoluteString ?? ""
-            )
+    private func executeForString(_ request: URLRequest, isGate: Bool) async throws -> String {
+        var lastError: Error?
+        for attempt in 0..<Self.maxTransientAttempts {
+            try Task.checkCancellation()
+            await waitIfOfflineBeforeRequest(isGate: isGate)
+            try Task.checkCancellation()
+
+            do {
+                let (data, response) = try await session.data(for: request, delegate: siteRedirectDelegate)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw AnimeHeavenClientError.httpError(
+                        statusCode: http.statusCode,
+                        url: request.url?.absoluteString ?? ""
+                    )
+                }
+                guard let text = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1) else {
+                    throw AnimeHeavenClientError.emptyBody(request.url?.absoluteString ?? "")
+                }
+                return text
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                if let urlErr = error as? URLError, urlErr.code == .cancelled { throw CancellationError() }
+                lastError = error
+                let isLast = attempt >= Self.maxTransientAttempts - 1
+                guard !isLast, Self.isTransientError(error) else {
+                    throw error
+                }
+                await backoffBeforeRetry(attempt: attempt, isGate: isGate)
+            }
         }
-        guard let text = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1) else {
-            throw AnimeHeavenClientError.emptyBody(request.url?.absoluteString ?? "")
+        throw lastError ?? AnimeHeavenClientError.emptyBody(request.url?.absoluteString ?? "")
+    }
+
+    private func waitIfOfflineBeforeRequest(isGate: Bool) async {
+        guard let policy = networkPolicy else { return }
+        if policy.isInHandoffOrOffline || policy.snapshot.requiresConnection {
+            let recovered = await policy.awaitConnected(timeoutSeconds: isGate ? 10.0 : 6.0)
+            if recovered {
+                flushConnections()
+            }
         }
-        return text
+    }
+
+    private func backoffBeforeRetry(attempt: Int, isGate: Bool) async {
+        if let policy = networkPolicy, policy.isInHandoffOrOffline || policy.snapshot.requiresConnection {
+            let recovered = await policy.awaitConnected(timeoutSeconds: isGate ? 10.0 : 6.0)
+            if recovered {
+                flushConnections()
+                return
+            }
+        }
+        let baseMs = Self.retryBackoffMs[min(attempt, Self.retryBackoffMs.count - 1)]
+        let jitterMs = Int.random(in: 0...max(25, baseMs / 5))
+        flushConnections()
+        try? await Task.sleep(for: .milliseconds(baseMs + jitterMs))
+    }
+
+    internal static func isTransientError(_ error: Error) -> Bool {
+        if let clientErr = error as? AnimeHeavenClientError {
+            if case .httpError(let code, _) = clientErr {
+                return retryableHttpCodes.contains(code)
+            }
+            return false
+        }
+        if let urlErr = error as? URLError {
+            return transientURLErrorCodes.contains(urlErr.code)
+        }
+        return false
     }
 
     public static func urlQueryEncode(_ raw: String) -> String {

@@ -32,10 +32,17 @@ public actor MultilingualSearchResolver {
             config.urlCache = nil
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
-            config.timeoutIntervalForRequest = 4
-            config.timeoutIntervalForResource = 5
+            config.waitsForConnectivity = true
+            config.allowsExpensiveNetworkAccess = true
+            config.allowsConstrainedNetworkAccess = true
+            config.timeoutIntervalForRequest = 5
+            config.timeoutIntervalForResource = 10
             self.session = URLSession(configuration: config)
         }
+    }
+
+    public func flushConnections() {
+        session.flush {}
     }
 
     private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }

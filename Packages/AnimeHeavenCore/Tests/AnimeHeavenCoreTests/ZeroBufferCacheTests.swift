@@ -138,12 +138,13 @@ struct ZeroBufferCacheTests {
             .appendingPathComponent("ah_zero_buf_test_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let chunkSize = Int(DiskChunkCache.chunkSizeBytes) // 512 KB
-        // Max cache = 5 chunks (2.5 MB), protected ratio = 40% (~2 chunks = 1 MB)
+        let chunkSize = Int(DiskChunkCache.chunkSizeBytes) // 1 MB
+        #expect(chunkSize == 1024 * 1024)
+        // Max cache = 5 chunks (5 MB), protected ratio = 50% (2.5 MB -> 2 chunks protected)
         let cache = DiskChunkCache(rootDirectory: dir, maxCacheBytes: Int64(chunkSize) * 5)
         await cache.warmUp()
 
-        // Mark 2 hot chunks (1 MB) in Tier A and write them first
+        // Mark 2 hot chunks (2 MB) in Tier A and write them first
         let hotKey = "ep:hot:100000000"
         await cache.markHotWindow(cacheKey: hotKey, offsets: [0, Int64(chunkSize)])
         let c0 = Data(repeating: 0xAA, count: chunkSize)
@@ -177,21 +178,105 @@ struct ZeroBufferCacheTests {
         #expect(await cache.hasChunk(cacheKey: hotKey, chunkOffset: Int64(chunkSize)))
         #expect(await cache.protectedSizeBytes() == Int64(chunkSize * 2))
 
-        // Demote trailing chunk 0 of hotKey -> Tier B
+        // Demote trailing chunk 0 of hotKey -> Tier B (O(episode chunks) index)
         await cache.demoteTrailingChunks(cacheKey: hotKey, behindOffset: Int64(chunkSize))
         #expect(await cache.protectedSizeBytes() == Int64(chunkSize))
+
+        // Unpin remaining chunk of hotKey -> 0 protected bytes
+        await cache.unpinKey(cacheKey: hotKey)
+        #expect(await cache.protectedSizeBytes() == 0)
 
         // Verify episode length persistence survives fresh DiskChunkCache restart
         await cache.recordEpisodeLength(episodeKey: "ep_persisted", contentLength: 142_000_000)
         let reloaded = DiskChunkCache(rootDirectory: dir, maxCacheBytes: Int64(chunkSize) * 5)
         #expect(await reloaded.knownContentLength(episodeKey: "ep_persisted") == 142_000_000)
 
-        // Verify 2 GB tiered storage scaling
+        // Verify 2-8 GB dynamic sizing formula + self-shrinking fix + 1.5 GB OS headroom floor
         let gb: Int64 = 1024 * 1024 * 1024
-        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 2 * gb) == 512 * 1024 * 1024)
-        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 6 * gb) == 1 * gb)
-        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 16 * gb) == 2 * gb)
-        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 1 * gb) == 256 * 1024 * 1024)
+        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 30 * gb, existingCacheBytes: 0, limit: .auto) == 4 * gb)
+        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 12 * gb, existingCacheBytes: 0, limit: .auto) == 3 * gb)
+        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 5 * gb, existingCacheBytes: 0, limit: .auto) == 2 * gb)
+        // Self-shrinking fix: 2 GB free + 2 GB existing = 4 GB effective pool -> 45% = 1.8 GB (does not drop to 512 MB!)
+        let antiShrink = DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 2 * gb, existingCacheBytes: 2 * gb, limit: .auto)
+        #expect(antiShrink == (4 * gb * 45) / 100)
+        // Explicit 8 GB clamped safely by 1.5 GB OS headroom on a 5 GB disk -> 3.5 GB
+        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 5 * gb, existingCacheBytes: 0, limit: .gb8) == (5 * gb - DiskChunkCache.defaultOsHeadroomBytes))
+        // Explicit 8 GB allowed in full on a 12 GB disk
+        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 12 * gb, existingCacheBytes: 0, limit: .gb8) == 8 * gb)
+        // Low storage floor below 1.5 GB headroom -> safe 512 MB cap on 1 GB disk
+        #expect(DiskChunkCache.calculateVideoCacheMaxBytes(usableSpaceBytes: 1 * gb, existingCacheBytes: 0, limit: .auto) == 512 * 1024 * 1024)
+    }
+
+    @Test func diskChunkCacheV1ToV2MigrationAndLiveLimitUpdate() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ah_v2_migration_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Seed legacy v1 .chk file WITHOUT .cache_v2 marker
+        let legacyFile = dir.appendingPathComponent("deadbeef_0.chk")
+        try Data(repeating: 0x55, count: 512 * 1024).write(to: legacyFile)
+        #expect(FileManager.default.fileExists(atPath: legacyFile.path))
+
+        let cache = DiskChunkCache(rootDirectory: dir)
+        await cache.warmUp()
+
+        // Legacy v1 chunk must be cleanly wiped and .cache_v2 marker created
+        #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent(".cache_v2").path))
+        #expect(await cache.totalSizeBytes() == 0)
+
+        // Write a v2 1 MB chunk, then verify second cold launch preserves it
+        let payload = Data(repeating: 0x33, count: Int(DiskChunkCache.chunkSizeBytes))
+        await cache.writeChunk(cacheKey: "ep:v2:50000000", chunkOffset: 0, data: payload)
+        #expect(await cache.totalSizeBytes() == DiskChunkCache.chunkSizeBytes)
+
+        let cache2 = DiskChunkCache(rootDirectory: dir)
+        await cache2.warmUp()
+        #expect(await cache2.hasChunk(cacheKey: "ep:v2:50000000", chunkOffset: 0))
+
+        // Verify live updateCacheLimit recalculates maxCacheBytes dynamically
+        let gb: Int64 = 1024 * 1024 * 1024
+        await cache2.updateCacheLimit(.gb4, usableSpaceBytes: 12 * gb)
+        #expect(await cache2.currentMaxCacheBytes() == 4 * gb)
+        await cache2.updateCacheLimit(.gb2, usableSpaceBytes: 12 * gb)
+        #expect(await cache2.currentMaxCacheBytes() == 2 * gb)
+    }
+
+    @Test func diskChunkCacheConcurrentWritesAndLegacyV2FilesRemainConsistent() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ah-concurrent-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = DiskChunkCache(rootDirectory: dir, maxCacheBytes: 8 * 1024 * 1024)
+        let key = "ep:concurrent:50000000"
+        await cache.warmUp()
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<80 {
+                group.addTask {
+                    await cache.writeChunk(cacheKey: key, chunkOffset: 0, data: Data(repeating: UInt8(i), count: 4096))
+                }
+                if i % 10 == 0 {
+                    group.addTask { await cache.clearAll() }
+                }
+            }
+        }
+        let expected = Data(repeating: 0xA5, count: 4096)
+        await cache.writeChunk(cacheKey: key, chunkOffset: 0, data: expected)
+        #expect(await cache.readChunk(cacheKey: key, chunkOffset: 0) == expected)
+        #expect(await cache.totalSizeBytes() == Int64(expected.count))
+
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "chk" }
+        #expect(files.count == 1)
+        let parts = files[0].deletingPathExtension().lastPathComponent.split(separator: "_")
+        let legacy = dir.appendingPathComponent("\(parts[0])_\(parts[1]).chk")
+        try Data(repeating: 0x11, count: 128).write(to: legacy)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: legacy.path)
+
+        let reloaded = DiskChunkCache(rootDirectory: dir, maxCacheBytes: 8 * 1024 * 1024)
+        #expect(await reloaded.readChunk(cacheKey: key, chunkOffset: 0) == expected)
+        #expect(await reloaded.totalSizeBytes() == Int64(expected.count))
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
     }
 
     @Test func networkPolicyEnforcesStrictWifiOnlyOnMeteredNetworks() {

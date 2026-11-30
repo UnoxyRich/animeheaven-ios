@@ -85,18 +85,62 @@ public final class SearchViewModel {
     @ObservationIgnored
     private let preloader: AnimePreloader?
     @ObservationIgnored
+    private let networkPolicy: NetworkPolicy?
+    @ObservationIgnored
     private let debounceMs: UInt64
     @ObservationIgnored
     private var activeTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var networkObserverTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastAttemptedFullMode: Bool = false
+    @ObservationIgnored
+    private var lastAttemptedCandidate: String?
 
     public init(
         gateway: SearchGateway,
         preloader: AnimePreloader? = nil,
-        debounceMs: UInt64 = 220
+        debounceMs: UInt64 = 220,
+        networkPolicy: NetworkPolicy? = nil
     ) {
         self.gateway = gateway
         self.preloader = preloader
         self.debounceMs = debounceMs
+        self.networkPolicy = networkPolicy
+    }
+
+    deinit {
+        activeTask?.cancel()
+        networkObserverTask?.cancel()
+    }
+
+    public func startObservingNetwork() {
+        guard networkObserverTask == nil, let policy = networkPolicy else { return }
+        networkObserverTask = Task { [weak self] in
+            for await transition in policy.observeNetworkTransitions() {
+                guard !Task.isCancelled, let self else { break }
+                if transition.snapshot.isConnected && (transition.cameOnline || transition.routeChanged) && self.errorMessage != nil && !self.isLoading {
+                    self.retryLastSearch()
+                }
+            }
+        }
+    }
+
+    public func stopObservingNetwork() {
+        networkObserverTask?.cancel()
+        networkObserverTask = nil
+    }
+
+    public func retryLastSearch() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let candidate = lastAttemptedCandidate, !candidate.isEmpty {
+            selectCandidateQuery(candidate)
+        } else if lastAttemptedFullMode {
+            submitFullSearch(trimmed)
+        } else {
+            onQueryChanged(trimmed)
+        }
     }
 
     public func loadRecentSearches() async {
@@ -111,6 +155,8 @@ public final class SearchViewModel {
     public func onQueryChanged(_ newValue: String) {
         query = newValue
         isFullSearchMode = false
+        lastAttemptedFullMode = false
+        lastAttemptedCandidate = nil
         matchedQuery = nil
         candidateQueries = []
         errorMessage = nil
@@ -158,6 +204,8 @@ public final class SearchViewModel {
         guard !target.isEmpty else { return }
         query = target
         isFullSearchMode = true
+        lastAttemptedFullMode = true
+        lastAttemptedCandidate = nil
         matchedQuery = nil
         candidateQueries = []
         isLoading = true
@@ -196,6 +244,8 @@ public final class SearchViewModel {
         let chosen = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty, !chosen.isEmpty else { return }
         let fullMode = isFullSearchMode
+        lastAttemptedFullMode = fullMode
+        lastAttemptedCandidate = chosen
         let existingCandidates = candidateQueries
         matchedQuery = chosen
         isLoading = true

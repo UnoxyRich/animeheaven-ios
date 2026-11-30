@@ -245,6 +245,18 @@ public final class MirrorHealthTracker: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Clears transient failure counts & cooldowns on network/VPN switches while preserving
+    /// `< 1 MB` stub-video markers, RTT latency, and throughput stats.
+    public func clearTransientCooldowns() {
+        lock.lock()
+        for (host, var stats) in statsByHost where !stats.isStubVideo && (stats.failureCount > 0 || stats.lastFailureAtMs > 0) {
+            stats.failureCount = 0
+            stats.lastFailureAtMs = 0
+            saveLocked(host: host, stats: stats, forcePersist: true)
+        }
+        lock.unlock()
+    }
+
     /// Strictly transitive tier sort key:
     /// Tier 0: Healthy with known throughput/latency (sorted by throughput-weighted latency score)
     /// Tier 1: Untried or cooled-down host (preserves original server order)

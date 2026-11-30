@@ -1,33 +1,51 @@
 import Foundation
 
-/// Sparse 512 KB chunk cache on disk keyed by shared episode key (`ep:<episodeKey>:<contentLength>`).
-/// Supports two-tier eviction protection (Tier A hot-start/resume/Watch-Next windows up to 40%
-/// budget vs Tier B watched streaming history), up to 2 GB storage scaling, and persisted episode
-/// byte lengths for 0 ms cold-start cache key lookup.
+/// Sparse 1 MB chunk cache on disk keyed by shared episode key (`ep:<episodeKey>:<contentLength>`).
+/// Supports two-tier eviction protection (Tier A hot-start/resume/Watch-Next windows up to 50%
+/// budget vs Tier B watched streaming history), dynamic 2–8 GB storage scaling with OS headroom floor,
+/// O(episode chunks) keyed index lookups, off-actor file I/O so proxy reads are never blocked,
+/// and persisted episode byte lengths for 0 ms cold-start cache key lookup.
 public actor DiskChunkCache {
-    public static let chunkSizeBytes: Int64 = 512 * 1024
-    private static let baseMaxBytes: Int64 = 512 * 1024 * 1024
-    private static let largeMaxBytes: Int64 = 1024 * 1024 * 1024
-    private static let xlargeMaxBytes: Int64 = 2 * 1024 * 1024 * 1024
-    private static let largeDiskThresholdBytes: Int64 = 4 * 1024 * 1024 * 1024
-    private static let xlargeDiskThresholdBytes: Int64 = 12 * 1024 * 1024 * 1024
-    private static let protectedBudgetRatio: Double = 0.40
+    public static let chunkSizeBytes: Int64 = 1024 * 1024
+    public static let defaultOsHeadroomBytes: Int64 = 1_536 * 1024 * 1024 // 1.5 GB OS floor
+    public static let minSafeCacheBytes: Int64 = 512 * 1024 * 1024
+    private static let headroomRecheckStepBytes: Int64 = 64 * 1024 * 1024
+    private static let protectedBudgetRatio: Double = 0.50
     private static let lengthsFilename = "episode_lengths.json"
+    private static let v2MarkerFilename = ".cache_v2"
+
+    private struct ChunkEntry: Sendable {
+        let url: URL
+        let size: Int64
+        var touchedAt: TimeInterval
+        let cacheKeyHash: String
+        let offset: Int64
+    }
 
     public let rootDirectory: URL
     public private(set) var maxCacheBytes: Int64
-    private let explicitBudget: Int64?
+    private var explicitBudget: Int64?
+    private var currentLimit: VideoCacheLimit
     private var isWarm = false
     private var totalCachedBytes: Int64 = 0
-    private var chunkFiles: [String: (url: URL, size: Int64, touchedAt: TimeInterval, cacheKeyHash: String, offset: Int64)] = [:]
+    private var bytesWrittenSinceHeadroomCheck: Int64 = 0
+    private var clearGeneration: UInt64 = 0
+    private var chunkFiles: [String: ChunkEntry] = [:]
+    private var chunkIdsByKeyHash: [String: Set<String>] = [:]
     private var protectedChunkIds = Set<String>()
+    private var protectedChunkIdsByKeyHash: [String: Set<String>] = [:]
     private var protectedBytes: Int64 = 0
     private var episodeLengths: [String: Int64] = [:]
 
-    public init(rootDirectory: URL, maxCacheBytes: Int64? = nil) {
+    public init(
+        rootDirectory: URL,
+        maxCacheBytes: Int64? = nil,
+        initialLimit: VideoCacheLimit = .auto
+    ) {
         self.rootDirectory = rootDirectory
         self.explicitBudget = maxCacheBytes
-        self.maxCacheBytes = maxCacheBytes ?? Self.baseMaxBytes
+        self.currentLimit = initialLimit
+        self.maxCacheBytes = maxCacheBytes ?? (2 * 1024 * 1024 * 1024)
     }
 
     public func warmUp() {
@@ -37,14 +55,63 @@ public actor DiskChunkCache {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? directory.setResourceValues(values)
-        if explicitBudget == nil {
-            maxCacheBytes = Self.calculateVideoCacheMaxBytes(usableSpaceBytes: Self.availableDiskBytes(at: directory))
-        }
+
+        Self.migrateV1IfNeeded(in: directory)
+
         let scanned = Self.scanExistingChunks(in: directory)
         self.chunkFiles = scanned.entries
+        self.chunkIdsByKeyHash = scanned.idsByHash
         self.totalCachedBytes = scanned.totalBytes
+        if explicitBudget == nil {
+            maxCacheBytes = Self.calculateVideoCacheMaxBytes(
+                usableSpaceBytes: Self.availableDiskBytes(at: directory),
+                existingCacheBytes: scanned.totalBytes,
+                limit: currentLimit
+            )
+        }
         self.episodeLengths = Self.loadEpisodeLengths(in: directory)
         isWarm = true
+
+        if totalCachedBytes > maxCacheBytes {
+            let evicted = collectEvictionTargetsLocked()
+            if !evicted.isEmpty {
+                Task.detached(priority: .background) {
+                    Self.removeFilesSync(evicted)
+                }
+            }
+        }
+    }
+
+    public func updateCacheLimit(
+        _ limit: VideoCacheLimit,
+        usableSpaceBytes: Int64? = nil
+    ) async {
+        warmUp()
+        currentLimit = limit
+        explicitBudget = nil
+        let usable: Int64
+        if let usableSpaceBytes {
+            usable = usableSpaceBytes
+        } else {
+            let dir = rootDirectory
+            usable = await Self.runDiskIO(priority: .utility) {
+                Self.availableDiskBytes(at: dir)
+            }
+        }
+        maxCacheBytes = Self.calculateVideoCacheMaxBytes(
+            usableSpaceBytes: usable,
+            existingCacheBytes: totalCachedBytes,
+            limit: limit
+        )
+        let evicted = collectEvictionTargetsLocked()
+        if !evicted.isEmpty {
+            await Self.removeFilesOffActor(evicted)
+        }
+    }
+
+    public func currentMaxCacheBytes() -> Int64 {
+        warmUp()
+        return maxCacheBytes
     }
 
     public static func buildEpisodeCacheKey(
@@ -58,17 +125,34 @@ public actor DiskChunkCache {
         return fallbackUrl
     }
 
-    public static func calculateVideoCacheMaxBytes(usableSpaceBytes: Int64) -> Int64 {
-        let clamped = max(0, usableSpaceBytes)
-        let target: Int64
-        if clamped >= xlargeDiskThresholdBytes {
-            target = xlargeMaxBytes
-        } else if clamped >= largeDiskThresholdBytes {
-            target = largeMaxBytes
-        } else {
-            target = baseMaxBytes
+    /// Dynamic cache sizing formula with existing-cache pool preservation (fixes self-shrinking)
+    /// and a strict OS free-space headroom floor.
+    public static func calculateVideoCacheMaxBytes(
+        usableSpaceBytes: Int64,
+        existingCacheBytes: Int64 = 0,
+        limit: VideoCacheLimit = .auto,
+        osHeadroomBytes: Int64 = defaultOsHeadroomBytes
+    ) -> Int64 {
+        let gb: Int64 = 1024 * 1024 * 1024
+        let effectivePool = max(0, usableSpaceBytes) + max(0, existingCacheBytes)
+        if effectivePool <= osHeadroomBytes {
+            return max(128 * 1024 * 1024, min(minSafeCacheBytes, effectivePool / 2))
         }
-        return min(target, clamped / 4)
+        let hardSafeMax = max(minSafeCacheBytes, effectivePool - osHeadroomBytes)
+        let requested: Int64
+        if let fixed = limit.fixedBytes {
+            requested = fixed
+        } else if effectivePool >= 24 * gb {
+            requested = 4 * gb
+        } else if effectivePool >= 10 * gb {
+            requested = 3 * gb
+        } else if effectivePool >= 4 * gb {
+            requested = 2 * gb
+        } else {
+            requested = 1 * gb
+        }
+        let autoRatioCap = limit == .auto ? (effectivePool * 45) / 100 : hardSafeMax
+        return max(256 * 1024 * 1024, min(requested, min(hardSafeMax, autoRatioCap)))
     }
 
     public static func parseTotalLengthFromHeaders(
@@ -190,7 +274,7 @@ public actor DiskChunkCache {
 
     // MARK: - Persistent Episode Length Index
 
-    public func recordEpisodeLength(episodeKey: String, contentLength: Int64) {
+    public func recordEpisodeLength(episodeKey: String, contentLength: Int64) async {
         guard !episodeKey.isEmpty, contentLength >= MirrorHealthTracker.minValidVideoBytes else { return }
         warmUp()
         if episodeLengths[episodeKey] == contentLength { return }
@@ -201,7 +285,11 @@ public actor DiskChunkCache {
                 episodeLengths.removeValue(forKey: key)
             }
         }
-        Self.saveEpisodeLengths(episodeLengths, in: rootDirectory)
+        let snapshot = episodeLengths
+        let dir = rootDirectory
+        await Self.runDiskIO(priority: .utility) {
+            Self.saveEpisodeLengths(snapshot, in: dir)
+        }
     }
 
     public func knownContentLength(episodeKey: String) -> Int64 {
@@ -209,14 +297,18 @@ public actor DiskChunkCache {
         return episodeLengths[episodeKey] ?? -1
     }
 
-    // MARK: - Tier A / Tier B Eviction Protection
+    // MARK: - Tier A / Tier B Eviction Protection (O(episode chunks))
 
     public func markHotWindow(cacheKey: String, offsets: [Int64]) {
         warmUp()
+        let hash = Self.fnv1a64Hex(cacheKey)
         for offset in offsets {
-            let id = chunkId(cacheKey: cacheKey, chunkOffset: offset)
-            if protectedChunkIds.insert(id).inserted, let entry = chunkFiles[id] {
-                protectedBytes += entry.size
+            let id = "\(hash)_\(offset)"
+            if protectedChunkIds.insert(id).inserted {
+                protectedChunkIdsByKeyHash[hash, default: []].insert(id)
+                if let entry = chunkFiles[id] {
+                    protectedBytes += entry.size
+                }
             }
         }
     }
@@ -225,28 +317,37 @@ public actor DiskChunkCache {
         guard behindOffset > 0 else { return }
         warmUp()
         let hash = Self.fnv1a64Hex(cacheKey)
+        guard var keyProtected = protectedChunkIdsByKeyHash[hash], !keyProtected.isEmpty else { return }
         var toRemove: [String] = []
-        for id in protectedChunkIds {
-            if let entry = chunkFiles[id], entry.cacheKeyHash == hash, entry.offset + entry.size <= behindOffset {
+        for id in keyProtected {
+            if let entry = chunkFiles[id], entry.offset + entry.size <= behindOffset {
                 toRemove.append(id)
                 protectedBytes = max(0, protectedBytes - entry.size)
             }
         }
-        for id in toRemove { protectedChunkIds.remove(id) }
+        guard !toRemove.isEmpty else { return }
+        for id in toRemove {
+            protectedChunkIds.remove(id)
+            keyProtected.remove(id)
+        }
+        if keyProtected.isEmpty {
+            protectedChunkIdsByKeyHash.removeValue(forKey: hash)
+        } else {
+            protectedChunkIdsByKeyHash[hash] = keyProtected
+        }
     }
 
     public func unpinKey(cacheKey: String) {
         warmUp()
         let hash = Self.fnv1a64Hex(cacheKey)
-        let prefix = "\(hash)_"
-        var toRemove: [String] = []
-        for id in protectedChunkIds where id.hasPrefix(prefix) {
-            toRemove.append(id)
-            if let entry = chunkFiles[id] {
+        guard let keyProtected = protectedChunkIdsByKeyHash.removeValue(forKey: hash), !keyProtected.isEmpty else {
+            return
+        }
+        for id in keyProtected {
+            if protectedChunkIds.remove(id) != nil, let entry = chunkFiles[id] {
                 protectedBytes = max(0, protectedBytes - entry.size)
             }
         }
-        for id in toRemove { protectedChunkIds.remove(id) }
     }
 
     public func protectedSizeBytes() -> Int64 {
@@ -254,7 +355,7 @@ public actor DiskChunkCache {
         return protectedBytes
     }
 
-    // MARK: - Chunk Read / Write
+    // MARK: - Chunk Read / Write (Off-Actor Disk I/O)
 
     public func hasChunk(cacheKey: String, chunkOffset: Int64) -> Bool {
         warmUp()
@@ -262,26 +363,49 @@ public actor DiskChunkCache {
         return chunkFiles[id] != nil
     }
 
-    public func readChunk(cacheKey: String, chunkOffset: Int64) -> Data? {
+    public func missingChunkOffsets(cacheKey: String, offsets: [Int64]) -> [Int64] {
+        warmUp()
+        let hash = Self.fnv1a64Hex(cacheKey)
+        let existing = chunkIdsByKeyHash[hash]
+        if existing == nil || existing?.isEmpty == true {
+            return offsets
+        }
+        let existingSet = existing!
+        var missing: [Int64] = []
+        missing.reserveCapacity(min(offsets.count, 32))
+        for offset in offsets {
+            let id = "\(hash)_\(offset)"
+            if !existingSet.contains(id) {
+                missing.append(offset)
+            }
+        }
+        return missing
+    }
+
+    public func readChunk(cacheKey: String, chunkOffset: Int64) async -> Data? {
         warmUp()
         let id = chunkId(cacheKey: cacheKey, chunkOffset: chunkOffset)
-        guard var entry = chunkFiles[id] else { return nil }
-        guard let data = try? Data(contentsOf: entry.url) else {
-            chunkFiles.removeValue(forKey: id)
-            totalCachedBytes = max(0, totalCachedBytes - entry.size)
-            if protectedChunkIds.remove(id) != nil {
-                protectedBytes = max(0, protectedBytes - entry.size)
+        guard let entry = chunkFiles[id] else { return nil }
+        let fileURL = entry.url
+        let data = await Self.runDiskIO(priority: .userInitiated) {
+            try? Data(contentsOf: fileURL)
+        }
+        guard let data else {
+            if let current = chunkFiles[id], current.url == fileURL {
+                removeEntryLocked(id: id, entry: current)
             }
             return nil
         }
-        entry.touchedAt = Date().timeIntervalSince1970
-        chunkFiles[id] = entry
+        if var current = chunkFiles[id] {
+            current.touchedAt = Date().timeIntervalSince1970
+            chunkFiles[id] = current
+        }
         return data
     }
 
     /// Reads an arbitrary byte slice `[startOffset, startOffset + length)` spanning one or more
-    /// cached 512 KB chunks without performing any network I/O.
-    public func readRange(cacheKey: String, startOffset: Int64, length: Int) -> Data? {
+    /// cached 1 MB chunks without performing any network I/O.
+    public func readRange(cacheKey: String, startOffset: Int64, length: Int) async -> Data? {
         guard startOffset >= 0, length > 0 else { return nil }
         warmUp()
         var out = Data()
@@ -290,7 +414,7 @@ public actor DiskChunkCache {
         let end = startOffset + Int64(length)
         while cursor < end {
             let cStart = Self.alignChunkStart(cursor)
-            guard let chunk = readChunk(cacheKey: cacheKey, chunkOffset: cStart) else { return nil }
+            guard let chunk = await readChunk(cacheKey: cacheKey, chunkOffset: cStart) else { return nil }
             let rel = Int(cursor - cStart)
             guard rel < chunk.count else { return nil }
             let take = min(Int(end - cursor), chunk.count - rel)
@@ -303,11 +427,12 @@ public actor DiskChunkCache {
     public func cachedBytesInWindow(cacheKey: String, startOffset: Int64, windowBytes: Int64, totalLength: Int64) -> Int64 {
         guard startOffset >= 0, windowBytes > 0, totalLength > 0 else { return 0 }
         warmUp()
+        let hash = Self.fnv1a64Hex(cacheKey)
         let end = min(totalLength, startOffset + windowBytes)
         var cursor = Self.alignChunkStart(startOffset)
         var sum: Int64 = 0
         while cursor < end {
-            let id = chunkId(cacheKey: cacheKey, chunkOffset: cursor)
+            let id = "\(hash)_\(cursor)"
             if let entry = chunkFiles[id] {
                 let overlapStart = max(startOffset, cursor)
                 let overlapEnd = min(end, cursor + entry.size)
@@ -320,26 +445,71 @@ public actor DiskChunkCache {
         return sum
     }
 
-    public func writeChunk(cacheKey: String, chunkOffset: Int64, data: Data) {
+    public func writeChunk(cacheKey: String, chunkOffset: Int64, data: Data) async {
         guard !data.isEmpty else { return }
         warmUp()
+        let gen = clearGeneration
         let hash = Self.fnv1a64Hex(cacheKey)
         let id = "\(hash)_\(chunkOffset)"
-        let fileURL = rootDirectory.appendingPathComponent("\(id).chk")
-        do {
-            try data.write(to: fileURL, options: .atomic)
-            let newSize = Int64(data.count)
-            let isPinned = protectedChunkIds.contains(id)
-            if let existing = chunkFiles[id] {
-                totalCachedBytes = max(0, totalCachedBytes - existing.size)
-                if isPinned { protectedBytes = max(0, protectedBytes - existing.size) }
+        // Each write gets its own path. Eviction and clearAll remove files off-actor, so
+        // reusing a chunk's old path could let an older deletion remove a newer write.
+        let fileURL = rootDirectory.appendingPathComponent("\(id)_\(UUID().uuidString).chk")
+
+        let wrote = await Self.runDiskIO(priority: .utility) { () -> Bool in
+            do {
+                try data.write(to: fileURL, options: .atomic)
+                return true
+            } catch {
+                return false
             }
-            chunkFiles[id] = (url: fileURL, size: newSize, touchedAt: Date().timeIntervalSince1970, cacheKeyHash: hash, offset: chunkOffset)
-            totalCachedBytes += newSize
-            if isPinned { protectedBytes += newSize }
-            evictIfNeeded()
-        } catch {
-            // Ignore transient disk write failures
+        }
+        guard wrote else { return }
+
+        guard gen == clearGeneration else {
+            await Self.removeFilesOffActor([fileURL])
+            return
+        }
+
+        let newSize = Int64(data.count)
+        let isPinned = protectedChunkIds.contains(id)
+        var supersededURL: URL?
+        if let existing = chunkFiles[id] {
+            totalCachedBytes = max(0, totalCachedBytes - existing.size)
+            if isPinned { protectedBytes = max(0, protectedBytes - existing.size) }
+            supersededURL = existing.url
+        }
+        chunkFiles[id] = ChunkEntry(
+            url: fileURL,
+            size: newSize,
+            touchedAt: Date().timeIntervalSince1970,
+            cacheKeyHash: hash,
+            offset: chunkOffset
+        )
+        chunkIdsByKeyHash[hash, default: []].insert(id)
+        totalCachedBytes += newSize
+        if isPinned { protectedBytes += newSize }
+
+        bytesWrittenSinceHeadroomCheck += newSize
+        if explicitBudget == nil && bytesWrittenSinceHeadroomCheck >= Self.headroomRecheckStepBytes {
+            bytesWrittenSinceHeadroomCheck = 0
+            let dir = rootDirectory
+            let limit = currentLimit
+            let usable = await Self.runDiskIO(priority: .utility) {
+                Self.availableDiskBytes(at: dir)
+            }
+            if gen == clearGeneration, explicitBudget == nil, currentLimit == limit {
+                maxCacheBytes = Self.calculateVideoCacheMaxBytes(
+                    usableSpaceBytes: usable,
+                    existingCacheBytes: totalCachedBytes,
+                    limit: limit
+                )
+            }
+        }
+
+        var filesToRemove = collectEvictionTargetsLocked()
+        if let supersededURL { filesToRemove.append(supersededURL) }
+        if !filesToRemove.isEmpty {
+            await Self.removeFilesOffActor(filesToRemove)
         }
     }
 
@@ -348,23 +518,51 @@ public actor DiskChunkCache {
         return totalCachedBytes
     }
 
-    public func clearAll() {
+    public func clearAll() async {
         warmUp()
-        for entry in chunkFiles.values {
-            try? FileManager.default.removeItem(at: entry.url)
-        }
+        clearGeneration &+= 1
+        var urlsToRemove = chunkFiles.values.map(\.url)
+        urlsToRemove.append(rootDirectory.appendingPathComponent(Self.lengthsFilename))
         chunkFiles.removeAll()
+        chunkIdsByKeyHash.removeAll()
         protectedChunkIds.removeAll()
+        protectedChunkIdsByKeyHash.removeAll()
         episodeLengths.removeAll()
-        try? FileManager.default.removeItem(at: rootDirectory.appendingPathComponent(Self.lengthsFilename))
         totalCachedBytes = 0
         protectedBytes = 0
+        bytesWrittenSinceHeadroomCheck = 0
+        await Self.removeFilesOffActor(urlsToRemove)
     }
 
-    private func evictIfNeeded() {
-        guard totalCachedBytes > maxCacheBytes else { return }
+    private func removeEntryLocked(id: String, entry: ChunkEntry) {
+        chunkFiles.removeValue(forKey: id)
+        if var set = chunkIdsByKeyHash[entry.cacheKeyHash] {
+            set.remove(id)
+            if set.isEmpty {
+                chunkIdsByKeyHash.removeValue(forKey: entry.cacheKeyHash)
+            } else {
+                chunkIdsByKeyHash[entry.cacheKeyHash] = set
+            }
+        }
+        totalCachedBytes = max(0, totalCachedBytes - entry.size)
+        if protectedChunkIds.remove(id) != nil {
+            protectedBytes = max(0, protectedBytes - entry.size)
+            if var pSet = protectedChunkIdsByKeyHash[entry.cacheKeyHash] {
+                pSet.remove(id)
+                if pSet.isEmpty {
+                    protectedChunkIdsByKeyHash.removeValue(forKey: entry.cacheKeyHash)
+                } else {
+                    protectedChunkIdsByKeyHash[entry.cacheKeyHash] = pSet
+                }
+            }
+        }
+    }
+
+    private func collectEvictionTargetsLocked() -> [URL] {
+        guard totalCachedBytes > maxCacheBytes else { return [] }
         let target = Int64(Double(maxCacheBytes) * 0.85)
         let protectedCap = Int64(Double(maxCacheBytes) * Self.protectedBudgetRatio)
+        var evictedURLs: [URL] = []
 
         // Phase 1: Evict oldest Tier B (unpinned watched chunks) first!
         let unpinned = chunkFiles
@@ -372,9 +570,8 @@ public actor DiskChunkCache {
             .sorted { $0.value.touchedAt < $1.value.touchedAt }
         for (id, entry) in unpinned {
             guard totalCachedBytes > target else { break }
-            try? FileManager.default.removeItem(at: entry.url)
-            chunkFiles.removeValue(forKey: id)
-            totalCachedBytes = max(0, totalCachedBytes - entry.size)
+            removeEntryLocked(id: id, entry: entry)
+            evictedURLs.append(entry.url)
         }
 
         // Phase 2: Only evict oldest Tier A pinned chunks if over total target or protected cap
@@ -384,13 +581,11 @@ public actor DiskChunkCache {
                 .sorted { $0.value.touchedAt < $1.value.touchedAt }
             for (id, entry) in pinned {
                 guard totalCachedBytes > target || protectedBytes > protectedCap else { break }
-                try? FileManager.default.removeItem(at: entry.url)
-                chunkFiles.removeValue(forKey: id)
-                protectedChunkIds.remove(id)
-                totalCachedBytes = max(0, totalCachedBytes - entry.size)
-                protectedBytes = max(0, protectedBytes - entry.size)
+                removeEntryLocked(id: id, entry: entry)
+                evictedURLs.append(entry.url)
             }
         }
+        return evictedURLs
     }
 
     private func chunkId(cacheKey: String, chunkOffset: Int64) -> String {
@@ -406,7 +601,40 @@ public actor DiskChunkCache {
         return String(format: "%016llx", hash)
     }
 
-    private static func availableDiskBytes(at url: URL) -> Int64 {
+    private nonisolated static func runDiskIO<T: Sendable>(
+        priority: TaskPriority,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await Task.detached(priority: priority, operation: work).value
+    }
+
+    private nonisolated static func removeFilesOffActor(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        await runDiskIO(priority: .background) {
+            Self.removeFilesSync(urls)
+        }
+    }
+
+    private nonisolated static func removeFilesSync(_ urls: [URL]) {
+        let fm = FileManager.default
+        for url in urls {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private nonisolated static func migrateV1IfNeeded(in dir: URL) {
+        let fm = FileManager.default
+        let marker = dir.appendingPathComponent(v2MarkerFilename)
+        guard !fm.fileExists(atPath: marker.path) else { return }
+        if let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: []) {
+            for url in urls where url.pathExtension == "chk" {
+                try? fm.removeItem(at: url)
+            }
+        }
+        try? Data("v2".utf8).write(to: marker, options: .atomic)
+    }
+
+    private nonisolated static func availableDiskBytes(at url: URL) -> Int64 {
         let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
             return important
@@ -414,10 +642,10 @@ public actor DiskChunkCache {
         if let cap = values?.volumeAvailableCapacity, cap > 0 {
             return Int64(cap)
         }
-        return 2 * 1024 * 1024 * 1024
+        return 4 * 1024 * 1024 * 1024
     }
 
-    private static func loadEpisodeLengths(in dir: URL) -> [String: Int64] {
+    private nonisolated static func loadEpisodeLengths(in dir: URL) -> [String: Int64] {
         let file = dir.appendingPathComponent(lengthsFilename)
         guard let data = try? Data(contentsOf: file),
               let map = try? JSONDecoder().decode([String: Int64].self, from: data) else {
@@ -426,36 +654,51 @@ public actor DiskChunkCache {
         return map
     }
 
-    private static func saveEpisodeLengths(_ map: [String: Int64], in dir: URL) {
+    private nonisolated static func saveEpisodeLengths(_ map: [String: Int64], in dir: URL) {
         let file = dir.appendingPathComponent(lengthsFilename)
         if let data = try? JSONEncoder().encode(map) {
             try? data.write(to: file, options: .atomic)
         }
     }
 
-    private static func scanExistingChunks(
+    private nonisolated static func scanExistingChunks(
         in dir: URL
-    ) -> (entries: [String: (url: URL, size: Int64, touchedAt: TimeInterval, cacheKeyHash: String, offset: Int64)], totalBytes: Int64) {
-        var entries: [String: (url: URL, size: Int64, touchedAt: TimeInterval, cacheKeyHash: String, offset: Int64)] = [:]
+    ) -> (entries: [String: ChunkEntry], idsByHash: [String: Set<String>], totalBytes: Int64) {
+        var entries: [String: ChunkEntry] = [:]
+        var idsByHash: [String: Set<String>] = [:]
         var total: Int64 = 0
+        var supersededURLs: [URL] = []
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return (entries, 0)
+            return (entries, idsByHash, 0)
         }
         for url in urls where url.pathExtension == "chk" {
-            let id = url.deletingPathExtension().lastPathComponent
-            let parts = id.split(separator: "_", maxSplits: 1)
-            let hash = parts.first.map(String.init) ?? ""
-            let offset = parts.count > 1 ? (Int64(parts[1]) ?? 0) : 0
+            let filename = url.deletingPathExtension().lastPathComponent
+            // Accept existing v2 <hash>_<offset>.chk files as well as uniquely named writes.
+            let parts = filename.split(separator: "_", maxSplits: 2)
+            guard parts.count >= 2, let offset = Int64(parts[1]), offset >= 0 else { continue }
+            let hash = String(parts[0])
+            let id = "\(hash)_\(offset)"
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let size = Int64(vals?.fileSize ?? 0)
             let touched = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
-            entries[id] = (url: url, size: size, touchedAt: touched, cacheKeyHash: hash, offset: offset)
+            if let existing = entries[id] {
+                if existing.touchedAt > touched ||
+                    (existing.touchedAt == touched && existing.url.lastPathComponent > url.lastPathComponent) {
+                    supersededURLs.append(url)
+                    continue
+                }
+                total -= existing.size
+                supersededURLs.append(existing.url)
+            }
+            entries[id] = ChunkEntry(url: url, size: size, touchedAt: touched, cacheKeyHash: hash, offset: offset)
+            idsByHash[hash, default: []].insert(id)
             total += size
         }
-        return (entries, total)
+        removeFilesSync(supersededURLs)
+        return (entries, idsByHash, total)
     }
 }

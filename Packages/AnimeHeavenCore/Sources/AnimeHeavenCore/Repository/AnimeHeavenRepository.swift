@@ -79,6 +79,7 @@ public actor AnimeHeavenRepository {
     private let snapshotDirectory: URL?
     private let multilingualResolver: MultilingualSearchResolver?
     private let multilingualSearchEnabled: @Sendable () -> Bool
+    private let networkGenerationProvider: @Sendable () -> UInt64
     private let coalescer = RequestCoalescer<String>()
 
     private var cachedHome: CachedEntry<HomeFeed>?
@@ -101,13 +102,21 @@ public actor AnimeHeavenRepository {
         database: SQLiteDatabase,
         snapshotDirectory: URL? = nil,
         multilingualResolver: MultilingualSearchResolver? = nil,
-        multilingualSearchEnabled: @escaping @Sendable () -> Bool = { true }
+        multilingualSearchEnabled: @escaping @Sendable () -> Bool = { true },
+        networkGenerationProvider: @escaping @Sendable () -> UInt64 = { 0 }
     ) {
         self.client = client
         self.database = database
         self.snapshotDirectory = snapshotDirectory
         self.multilingualResolver = multilingualResolver
         self.multilingualSearchEnabled = multilingualSearchEnabled
+        self.networkGenerationProvider = networkGenerationProvider
+    }
+
+    /// Marks all cached gate streams stale on network/VPN switch while keeping their cached
+    /// values intact for 0 ms warm-start fallback when chunks are already on disk.
+    public func onNetworkRouteChanged() {
+        cachedStreams.transformValues { CachedEntry(value: $0.value, fetchedAt: 0) }
     }
 
     public func seasonHeader() -> (path: String?, label: String?) {
@@ -247,7 +256,8 @@ public actor AnimeHeavenRepository {
     @discardableResult
     public func refreshHomeFeed() async throws -> HomeFeed {
         let generation = cacheGeneration
-        let html = try await coalescer.getOrFetch(key: "\(generation):\(Self.keyHome)") { [client] in
+        let netGen = networkGenerationProvider()
+        let html = try await coalescer.getOrFetch(key: "\(generation):\(netGen):\(Self.keyHome)") { [client] in
             try await client.fetchHtml(relativePath: "index.php")
         }
         let feed = AnimeHeavenParser.parseHome(html: html)
@@ -292,7 +302,8 @@ public actor AnimeHeavenRepository {
         isPopularRank: Bool
     ) async throws -> ChartFeedResult {
         let generation = cacheGeneration
-        let html = try await coalescer.getOrFetch(key: "\(generation):\(cacheKey)") { [client] in
+        let netGen = networkGenerationProvider()
+        let html = try await coalescer.getOrFetch(key: "\(generation):\(netGen):\(cacheKey)") { [client] in
             try await client.fetchHtml(relativePath: relativePath)
         }
         let result = AnimeHeavenParser.parseChartPage(html: html, isPopularRank: isPopularRank)
@@ -327,7 +338,8 @@ public actor AnimeHeavenRepository {
     @discardableResult
     public func refreshGridFeed(cacheKey: String, relativePath: String) async throws -> ChartFeedResult {
         let generation = cacheGeneration
-        let html = try await coalescer.getOrFetch(key: "\(generation):\(cacheKey)") { [client] in
+        let netGen = networkGenerationProvider()
+        let html = try await coalescer.getOrFetch(key: "\(generation):\(netGen):\(cacheKey)") { [client] in
             try await client.fetchHtml(relativePath: relativePath)
         }
         let result = AnimeHeavenParser.parseSimilarGrid(html: html)
@@ -363,8 +375,9 @@ public actor AnimeHeavenRepository {
     @discardableResult
     public func refreshAnimeDetail(animeId: String) async throws -> AnimeDetail {
         let generation = cacheGeneration
+        let netGen = networkGenerationProvider()
         let dbKey = "detail:\(animeId)"
-        let html = try await coalescer.getOrFetch(key: "\(generation):\(dbKey)") { [client] in
+        let html = try await coalescer.getOrFetch(key: "\(generation):\(netGen):\(dbKey)") { [client] in
             try await client.fetchHtml(relativePath: "anime.php?\(animeId)")
         }
         let detail = AnimeHeavenParser.parseAnimeDetail(animeId: animeId, html: html)
@@ -397,7 +410,9 @@ public actor AnimeHeavenRepository {
                 }
             }
         }
-        let coalesceKey = "gate:\(episodeKey)"
+        let netGen = networkGenerationProvider()
+        let modeTag = forceRefresh ? "fresh" : "std"
+        let coalesceKey = "\(cacheGeneration):\(netGen):gate:\(episodeKey):\(modeTag)"
         let html = try await coalescer.getOrFetch(key: coalesceKey) { [client] in
             try await client.fetchGateHtml(episodeKey: episodeKey, animeId: animeId)
         }
@@ -473,7 +488,8 @@ public actor AnimeHeavenRepository {
         if let mem = cachedFastSearch.get(key), !mem.isStale(softTTLMs: Self.ttlSearchMs) {
             return mem.value
         }
-        let html = try await coalescer.getOrFetch(key: "fast:\(key)") { [client] in
+        let netGen = networkGenerationProvider()
+        let html = try await coalescer.getOrFetch(key: "\(cacheGeneration):\(netGen):fast:\(key)") { [client] in
             try await client.fetchFastSearch(query: cleaned)
         }
         let items = AnimeHeavenParser.parseFastSearch(html: html)

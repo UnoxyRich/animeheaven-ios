@@ -94,6 +94,14 @@ public final class LruCache<Key: Hashable & Sendable, Value: Sendable>: @uncheck
         return map.values.map(\.value)
     }
 
+    public func transformValues(_ transform: (Value) -> Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        for node in map.values {
+            node.value = transform(node.value)
+        }
+    }
+
     private func insertAtHead(_ node: Node) {
         node.prev = nil
         node.next = head

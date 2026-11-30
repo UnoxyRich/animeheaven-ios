@@ -126,15 +126,41 @@ struct SettingsView: View {
                     Text(settings.preloadMode.subtitle)
                         .font(.caption)
                         .foregroundStyle(palette.textMuted)
+
+                    Toggle("Large Buffer on Cellular", isOn: Binding(
+                        get: { settings.allowLargeCellularBuffer },
+                        set: { settings.allowLargeCellularBuffer = $0 }
+                    ))
+                    .tint(palette.crimson)
+                    Text("Buffer full episodes and Watch Next on cellular data; off uses a 64 MB buffer on cellular.")
+                        .font(.caption)
+                        .foregroundStyle(palette.textMuted)
                 }
                 .listRowBackground(palette.surface)
                 .listRowSeparatorTint(palette.borderSubtle)
 
                 Section("Storage & Cache") {
+                    Picker("Video Cache Limit", selection: Binding(
+                        get: { settings.videoCacheLimit },
+                        set: { newLimit in
+                            Task {
+                                await container.updateVideoCacheLimit(newLimit)
+                                await reloadCacheStats("Updated video cache limit to \(newLimit.displayName)")
+                            }
+                        }
+                    )) {
+                        ForEach(VideoCacheLimit.allCases) { limit in
+                            Text(limit.displayName).tag(limit)
+                        }
+                    }
+
                     if let summary = cacheSummary {
                         LabeledContent("Web & Metadata", value: "\(summary.webPages) pages (\(formatBytes(summary.webBytes)))")
                         LabeledContent("Image Cache", value: formatBytes(summary.imageBytes))
-                        LabeledContent("Video Chunk Cache", value: formatBytes(summary.videoBytes))
+                        LabeledContent(
+                            "Video Chunk Cache",
+                            value: "\(formatBytes(summary.videoBytes)) / \(formatBytes(summary.videoMaxBytes))"
+                        )
                         LabeledContent("Total", value: formatBytes(summary.totalBytes))
                     } else {
                         ProgressView()

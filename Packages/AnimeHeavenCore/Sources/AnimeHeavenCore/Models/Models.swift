@@ -34,11 +34,38 @@ public enum PreloadMode: String, Codable, Sendable, Hashable, CaseIterable {
     public var subtitle: String {
         switch self {
         case .aggressive:
-            return "Preload Continue Watching, Home, Bookmarks & instant Watch Next (20 MB) on Wi-Fi (off on cellular)"
+            return "Preload Continue Watching, Home, Bookmarks & instant Watch Next (64 MB) on Wi-Fi (off on cellular)"
         case .balanced:
-            return "Preload Continue Watching, Hero Banner, Detail & 10 MB Watch Next on Wi-Fi (off on cellular)"
+            return "Preload Continue Watching, Hero Banner, Detail & 24 MB Watch Next on Wi-Fi (off on cellular)"
         case .dataSaver:
             return "Metadata & thumbnails only • zero background video preloading"
+        }
+    }
+}
+
+public enum VideoCacheLimit: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
+    case auto = "AUTO"
+    case gb2 = "GB_2"
+    case gb4 = "GB_4"
+    case gb8 = "GB_8"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto (2–4 GB)"
+        case .gb2: return "2 GB"
+        case .gb4: return "4 GB"
+        case .gb8: return "8 GB"
+        }
+    }
+
+    public var fixedBytes: Int64? {
+        switch self {
+        case .auto: return nil
+        case .gb2: return 2 * 1024 * 1024 * 1024
+        case .gb4: return 4 * 1024 * 1024 * 1024
+        case .gb8: return 8 * 1024 * 1024 * 1024
         }
     }
 }

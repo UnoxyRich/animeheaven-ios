@@ -7,6 +7,31 @@ final class AnimeHeavenUITests: XCTestCase {
     }
 
     @MainActor
+    func testLiveEpisodeOnePlaysFirstMinuteAtDoubleSpeed() throws {
+        let app = XCUIApplication()
+        app.launchArguments += ["-UITestDisableAutoScroll", "-UITestLivePlayback"]
+        app.launch()
+
+        let status = app.staticTexts["ci.live-playback"]
+        XCTAssertTrue(status.waitForExistence(timeout: 120), "Live episode lookup or player launch failed: \(app.debugDescription)")
+        let ended = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value CONTAINS %@", "phase=ended"), object: status
+        )
+        let result = XCTWaiter.wait(for: [ended], timeout: 150)
+        let value = status.value as? String ?? "missing status"
+        print("Live playback: \(value)")
+        XCTAssertEqual(result, .completed, "The live one-minute clip did not finish: \(value)")
+        XCTAssertTrue(value.contains("double=true"), "AVPlayer never played at 2×: \(value)")
+        XCTAssertTrue(value.contains("frame=true"), "AVPlayer did not decode a video frame: \(value)")
+        let position = value.split(separator: ";")
+            .first(where: { $0.hasPrefix("position=") })
+            .flatMap { Int($0.dropFirst("position=".count)) } ?? -1
+        XCTAssertGreaterThanOrEqual(position, 58_000, "Playback ended before the first minute")
+        XCTAssertLessThanOrEqual(position, 61_000, "Playback must not go beyond the first minute")
+        app.terminate()
+    }
+
+    @MainActor
     func testFullAppWalkthroughCapturesScreenshots() throws {
         let app = XCUIApplication()
         app.launchArguments += ["-UITestDisableAutoScroll", "-UITestTrackArtwork"]
