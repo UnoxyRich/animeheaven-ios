@@ -25,7 +25,7 @@ final class AnimeHeavenUITests: XCTestCase {
         XCTAssertTrue(value.contains("frame=true"), "AVPlayer did not decode a video frame: \(value)")
         let position = value.split(separator: ";")
             .first(where: { $0.hasPrefix("position=") })
-            .flatMap { Int($0.dropFirst("position=".count)) } ?? -1
+            .flatMap { Int($0.dropFirst("position=".count).replacingOccurrences(of: ",", with: "")) } ?? -1
         XCTAssertGreaterThanOrEqual(position, 58_000, "Playback ended before the first minute")
         XCTAssertLessThanOrEqual(position, 61_000, "Playback must not go beyond the first minute")
         app.terminate()
