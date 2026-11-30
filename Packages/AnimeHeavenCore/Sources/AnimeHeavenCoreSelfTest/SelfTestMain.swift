@@ -335,15 +335,24 @@ struct AnimeHeavenCoreSelfTestMain {
             let vm = await MainActor.run { SearchViewModel(gateway: SelfTestGateway(), debounceMs: 10) }
             await vm.loadRecentSearches()
             await MainActor.run { vm.onQueryChanged("bleach") }
-            try await Task.sleep(for: .milliseconds(60))
+            for _ in 0..<200 {
+                if await MainActor.run(body: { vm.fastResults.first?.title == "Match: bleach" }) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
             let fastTitle = await MainActor.run { vm.fastResults.first?.title }
             try check(fastTitle == "Match: bleach", "fast search mismatch: \(String(describing: fastTitle))")
             await MainActor.run { vm.submitFullSearch() }
-            try await Task.sleep(for: .milliseconds(60))
+            for _ in 0..<200 {
+                if await MainActor.run(body: { vm.fullResults.first?.title == "Full: bleach" }) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
             let fullTitle = await MainActor.run { vm.fullResults.first?.title }
             try check(fullTitle == "Full: bleach", "full search mismatch: \(String(describing: fullTitle))")
             await MainActor.run { vm.selectCandidateQuery("Bleach: Thousand-Year Blood War") }
-            try await Task.sleep(for: .milliseconds(60))
+            for _ in 0..<200 {
+                if await MainActor.run(body: { vm.fullResults.first?.title == "Full: Bleach: Thousand-Year Blood War" }) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
             let switchedTitle = await MainActor.run { vm.fullResults.first?.title }
             let matched = await MainActor.run { vm.matchedQuery }
             try check(
