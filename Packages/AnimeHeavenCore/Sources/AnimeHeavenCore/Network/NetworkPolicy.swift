@@ -85,6 +85,7 @@ public final class NetworkPolicy: @unchecked Sendable {
     private var unmeteredContinuations: [UUID: AsyncStream<Bool>.Continuation] = [:]
     private var transitionContinuations: [UUID: AsyncStream<NetworkTransition>.Continuation] = [:]
     private var connectedWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var initialPathWaiters: [UUID: CheckedContinuation<NetworkSnapshot, Never>] = [:]
 
     private let preloadModeProvider: @Sendable () -> PreloadMode
     private let allowLargeCellularBufferProvider: @Sendable () -> Bool
@@ -158,10 +159,14 @@ public final class NetworkPolicy: @unchecked Sendable {
         transitionContinuations.removeAll()
         let waiters = Array(connectedWaiters.values)
         connectedWaiters.removeAll()
+        let pathWaiters = Array(initialPathWaiters.values)
+        initialPathWaiters.removeAll()
+        let snap = _snapshot
         lock.unlock()
         for cont in unmetered { cont.finish() }
         for cont in transitions { cont.finish() }
         for waiter in waiters { waiter.resume(returning: false) }
+        for waiter in pathWaiters { waiter.resume(returning: snap) }
     }
 
     internal func applyPathUpdate(
@@ -260,8 +265,13 @@ public final class NetworkPolicy: @unchecked Sendable {
         let unmeteredListeners = shouldEmitUnmetered ? Array(unmeteredContinuations.values) : []
         let waiters = Array(connectedWaiters.values)
         connectedWaiters.removeAll()
+        let pathWaiters = Array(initialPathWaiters.values)
+        initialPathWaiters.removeAll()
         lock.unlock()
 
+        for waiter in pathWaiters {
+            waiter.resume(returning: newSnap)
+        }
         for waiter in waiters {
             waiter.resume(returning: true)
         }
@@ -294,7 +304,7 @@ public final class NetworkPolicy: @unchecked Sendable {
         if !hadInitial {
             _hasReceivedInitialPath = true
             _isInHandoff = false
-            _snapshot = NetworkSnapshot(
+            let snap = NetworkSnapshot(
                 isConnected: false,
                 requiresConnection: requiresConnection,
                 isMetered: metered,
@@ -303,7 +313,13 @@ public final class NetworkPolicy: @unchecked Sendable {
                 interfaceSignature: signature,
                 generation: _snapshot.generation
             )
+            _snapshot = snap
+            let pathWaiters = Array(initialPathWaiters.values)
+            initialPathWaiters.removeAll()
             lock.unlock()
+            for waiter in pathWaiters {
+                waiter.resume(returning: snap)
+            }
             return
         }
 
@@ -433,6 +449,70 @@ public final class NetworkPolicy: @unchecked Sendable {
         }
     }
 
+    private func currentInitialPathState() -> (ready: Bool, snapshot: NetworkSnapshot) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_hasReceivedInitialPath || monitor == nil, _snapshot)
+    }
+
+    /// Waits for the initial `NWPathMonitor` snapshot before startup preloading evaluates network state.
+    @discardableResult
+    public func awaitInitialPath(timeoutSeconds: Double = 2.0) async -> NetworkSnapshot {
+        let initial = currentInitialPathState()
+        if initial.ready {
+            return initial.snapshot
+        }
+
+        guard timeoutSeconds > 0, !Task.isCancelled else {
+            return initial.snapshot
+        }
+
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<NetworkSnapshot, Never>) in
+                if self.registerInitialPathWaiter(id: waiterId, continuation: continuation) {
+                    let timeoutNs = UInt64(max(1, (timeoutSeconds * 1_000_000_000.0).rounded()))
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNs)
+                        self?.resolveInitialPathWaiter(id: waiterId)
+                    }
+                }
+            }
+        } onCancel: {
+            self.resolveInitialPathWaiter(id: waiterId)
+        }
+    }
+
+    private func registerInitialPathWaiter(
+        id: UUID,
+        continuation: CheckedContinuation<NetworkSnapshot, Never>
+    ) -> Bool {
+        lock.lock()
+        if _hasReceivedInitialPath || monitor == nil {
+            let snap = _snapshot
+            lock.unlock()
+            continuation.resume(returning: snap)
+            return false
+        }
+        if Task.isCancelled {
+            let snap = _snapshot
+            lock.unlock()
+            continuation.resume(returning: snap)
+            return false
+        }
+        initialPathWaiters[id] = continuation
+        lock.unlock()
+        return true
+    }
+
+    private func resolveInitialPathWaiter(id: UUID) {
+        lock.lock()
+        let waiter = initialPathWaiters.removeValue(forKey: id)
+        let snap = _snapshot
+        lock.unlock()
+        waiter?.resume(returning: snap)
+    }
+
     public func awaitConnected(timeoutSeconds: Double) async -> Bool {
         if !isInHandoffOrOffline {
             return true
@@ -526,11 +606,14 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var effectiveMode: PreloadMode {
-        Self.resolveEffectiveMode(configured: preloadModeProvider(), metered: isMetered)
+        Self.resolveEffectiveMode(
+            configured: preloadModeProvider(),
+            metered: isMetered && !allowLargeCellularBuffer
+        )
     }
 
     public var allowBackgroundVideoPreload: Bool {
-        effectiveMode != .dataSaver && !isMetered
+        effectiveMode != .dataSaver && (!isMetered || allowLargeCellularBuffer)
     }
 
     public var allowWatchNextVideoPreload: Bool {
@@ -567,7 +650,7 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public func continueVideoBytes(index: Int) -> Int64 {
-        guard !isMetered else { return 0 }
+        guard !isMetered || allowLargeCellularBuffer else { return 0 }
         switch effectiveMode {
         case .aggressive:
             if index == 0 { return 8 * 1024 * 1024 }
@@ -596,7 +679,7 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public func bannerVideoBytes(index: Int) -> Int64 {
-        guard !isMetered else { return 0 }
+        guard !isMetered || allowLargeCellularBuffer else { return 0 }
         switch effectiveMode {
         case .aggressive: return index == 0 ? 6 * 1024 * 1024 : 5 * 1024 * 1024
         case .balanced: return index == 0 ? 3 * 1024 * 1024 : 0
@@ -613,11 +696,11 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var bookmarkVideoCount: Int {
-        effectiveMode == .aggressive && !isMetered ? 15 : 0
+        effectiveMode == .aggressive && (!isMetered || allowLargeCellularBuffer) ? 15 : 0
     }
 
     public var bookmarkVideoBytes: Int64 {
-        effectiveMode == .aggressive && !isMetered ? 4608 * 1024 : 0
+        effectiveMode == .aggressive && (!isMetered || allowLargeCellularBuffer) ? 4608 * 1024 : 0
     }
 
     public var homePopularDetailCount: Int {
@@ -637,7 +720,7 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var homeShowVideoBytes: Int64 {
-        effectiveMode == .aggressive && !isMetered ? 4 * 1024 * 1024 : 0
+        effectiveMode == .aggressive && (!isMetered || allowLargeCellularBuffer) ? 4 * 1024 * 1024 : 0
     }
 
     public var catalogDetailCount: Int {
@@ -649,11 +732,11 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var catalogVideoCount: Int {
-        effectiveMode == .aggressive && !isMetered ? 8 : 0
+        effectiveMode == .aggressive && (!isMetered || allowLargeCellularBuffer) ? 8 : 0
     }
 
     public var detailPrimaryVideoBytes: Int64 {
-        guard !isMetered else { return 0 }
+        guard !isMetered || allowLargeCellularBuffer else { return 0 }
         switch effectiveMode {
         case .aggressive: return 8 * 1024 * 1024
         case .balanced: return 4 * 1024 * 1024
@@ -662,7 +745,27 @@ public final class NetworkPolicy: @unchecked Sendable {
     }
 
     public var detailFollowupVideoBytes: Int64 {
-        effectiveMode == .aggressive && !isMetered ? 4 * 1024 * 1024 : 0
+        effectiveMode == .aggressive && (!isMetered || allowLargeCellularBuffer) ? 4 * 1024 * 1024 : 0
+    }
+
+    /// Cap for low-priority continuous rolling buffering of the top Continue Watching episode on app open.
+    public var backgroundContinuousBufferBytes: Int64 {
+        guard allowBackgroundVideoPreload else { return 0 }
+        switch effectiveMode {
+        case .aggressive: return 128 * 1024 * 1024
+        case .balanced: return 32 * 1024 * 1024
+        case .dataSaver: return 0
+        }
+    }
+
+    /// Cap for low-priority continuous rolling buffering of the top Continue Watching item's Watch Next episode.
+    public var backgroundWatchNextContinuousBufferBytes: Int64 {
+        guard allowWatchNextVideoPreload else { return 0 }
+        switch preloadModeProvider() {
+        case .aggressive: return 64 * 1024 * 1024
+        case .balanced: return 24 * 1024 * 1024
+        case .dataSaver: return 0
+        }
     }
 
     public var nextEpisodeInitialBytes: Int64 {

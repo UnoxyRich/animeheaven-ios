@@ -622,6 +622,49 @@ struct AnimeHeavenCoreSelfTestMain {
             try check(metas.map(\.cacheKey) == ["vmeta:ep1"], "recent vmeta mismatch")
         }
 
+        await run("NetworkPolicy: awaitInitialPath returns immediately when monitor disabled") {
+            let policy = NetworkPolicy(
+                preloadModeProvider: { .aggressive },
+                allowLargeCellularBufferProvider: { true },
+                startMonitor: false
+            )
+            let snap = await policy.awaitInitialPath(timeoutSeconds: 0.2)
+            try check(snap.isConnected, "startMonitor=false should return immediately")
+            try check(policy.allowBackgroundVideoPreload, "unmetered aggressive should allow background preload")
+            try check(policy.backgroundContinuousBufferBytes == 128 * 1024 * 1024, "unmetered aggressive rolling cap mismatch")
+        }
+
+        await run("DiskChunkCache: savedDirectory isolated from LRU video_cache budget") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ah-selftest-saved-\(UUID().uuidString)", isDirectory: true)
+            let cacheDir = root.appendingPathComponent("video_cache", isDirectory: true)
+            let savedDir = root.appendingPathComponent("saved_video", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let chunkSize = Int(DiskChunkCache.chunkSizeBytes)
+            let cache = DiskChunkCache(rootDirectory: cacheDir, savedDirectory: savedDir, maxCacheBytes: Int64(chunkSize) * 3)
+            let savedKey = "ep:saved_ep:50000000"
+            await cache.writeChunk(cacheKey: savedKey, chunkOffset: 0, data: Data(repeating: 0x5A, count: chunkSize))
+            await cache.pinSavedEpisode(cacheKey: savedKey)
+
+            let isSaved = await cache.isEpisodeSaved(cacheKey: savedKey)
+            let savedSize = await cache.savedSizeBytes()
+            let lruSize = await cache.totalSizeBytes()
+            try check(isSaved, "episode should be marked saved")
+            try check(savedSize == Int64(chunkSize), "savedSizeBytes mismatch")
+            try check(lruSize == 0, "saved episode should not count against LRU video_cache")
+
+            // Overflow LRU video_cache with Tier-B chunks; saved episode must survive
+            for i in 0..<6 {
+                await cache.writeChunk(cacheKey: "ep:lru_\(i):50000000", chunkOffset: 0, data: Data(repeating: UInt8(i), count: chunkSize))
+            }
+            await cache.clearAll()
+            let hasSavedAfterClear = await cache.hasChunk(cacheKey: savedKey, chunkOffset: 0)
+            let savedSizeAfterClear = await cache.savedSizeBytes()
+            try check(hasSavedAfterClear, "saved chunk must survive LRU clearAll")
+            try check(savedSizeAfterClear == Int64(chunkSize), "savedSizeBytes must survive clearAll")
+        }
+
         print("\nSelf-Test Summary: \(stats.passed) passed, \(stats.failed) failed")
         if stats.failed > 0 {
             exit(1)

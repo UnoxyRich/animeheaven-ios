@@ -129,7 +129,7 @@ public actor AnimePreloader {
             await chunkBooster.cancelPreloadsExcept(Set<String>())
             return
         }
-        if transition.becameUnmetered || (transition.cameOnline && !transition.snapshot.isMetered) {
+        if transition.becameUnmetered || (transition.cameOnline && (!transition.snapshot.isMetered || networkPolicy.allowLargeCellularBuffer)) {
             onUnmeteredNetworkAvailable()
         }
     }
@@ -192,12 +192,13 @@ public actor AnimePreloader {
             // Wave 0: Top 3 Continue Watching + Hero Banner #1
             let cwCap = networkPolicy.maxContinueWatchingCount
             let wave0Cw = Array(continueItems.prefix(min(3, cwCap)))
+            var topContinueWarmup: PreparedEpisodeWarmup?
             for (idx, cw) in wave0Cw.enumerated() {
                 if Task.isCancelled { return }
                 warmedAnimeVideoIds.insert(cw.animeId)
                 let bytes = networkPolicy.continueVideoBytes(index: idx)
                 if idx == 0 { lastTopContinueKey = cw.targetEpisodeKey }
-                _ = await warmEpisode(
+                let warmed = await warmEpisode(
                     episodeKey: cw.targetEpisodeKey,
                     animeId: cw.animeId,
                     animeTitle: cw.animeTitle,
@@ -205,8 +206,10 @@ public actor AnimePreloader {
                     videoBytes: bytes,
                     resumePositionMs: cw.resumePositionMs,
                     estimatedDurationMs: cw.durationMs,
-                    highPriority: true
+                    highPriority: true,
+                    pinTierA: true
                 )
+                if idx == 0 { topContinueWarmup = warmed }
             }
 
             if let firstBanner = feed.banners.first, warmedAnimeVideoIds.insert(firstBanner.animeId).inserted {
@@ -264,19 +267,19 @@ public actor AnimePreloader {
                 }
             }
 
-            // Wave 2: Home Popular Strip + Home Schedule (every show's start/resume seconds, paced)
+            // Wave 2: Home Popular Strip + Home Schedule (every show's start/resume seconds, paced, Tier B)
             let showVideoBytes = networkPolicy.homeShowVideoBytes
             for card in feed.popularItems.prefix(networkPolicy.homePopularDetailCount) {
                 if Task.isCancelled { return }
                 await yieldWhileUserBusy()
                 let vBytes: Int64 = warmedAnimeVideoIds.insert(card.id).inserted ? showVideoBytes : 0
-                await warmAnimeWithPrimaryVideo(animeId: card.id, videoBytes: vBytes, highPriority: false, paced: true)
+                await warmAnimeWithPrimaryVideo(animeId: card.id, videoBytes: vBytes, highPriority: false, paced: true, pinTierA: false)
             }
             for card in feed.scheduleItems.prefix(networkPolicy.homeScheduleDetailCount) {
                 if Task.isCancelled { return }
                 await yieldWhileUserBusy()
                 let vBytes: Int64 = warmedAnimeVideoIds.insert(card.id).inserted ? showVideoBytes : 0
-                await warmAnimeWithPrimaryVideo(animeId: card.id, videoBytes: vBytes, highPriority: false, paced: true)
+                await warmAnimeWithPrimaryVideo(animeId: card.id, videoBytes: vBytes, highPriority: false, paced: true, pinTierA: false)
             }
 
             // Wave 2b: Background catalog tabs
@@ -287,6 +290,11 @@ public actor AnimePreloader {
             if let seasonPath = feed.seasonPath, !seasonPath.isEmpty {
                 await yieldWhileUserBusy()
                 await warmCatalogTab(cacheKey: "season:\(seasonPath)", path: seasonPath, isPopular: false)
+            }
+
+            // Wave 3: Low-priority continuous rolling buffer for top Continue Watching & its Watch Next
+            if !Task.isCancelled, let topCw = wave0Cw.first {
+                await runBackgroundContinuousBoost(topCw: topCw, initialWarmup: topContinueWarmup)
             }
         }
     }
@@ -364,7 +372,7 @@ public actor AnimePreloader {
                 if Task.isCancelled { return }
                 await self.yieldWhileUserBusy()
                 let vBytes: Int64 = idx < videoCap ? videoBytes : 0
-                await self.warmAnimeWithPrimaryVideo(animeId: card.id, videoBytes: vBytes, highPriority: false, paced: true)
+                await self.warmAnimeWithPrimaryVideo(animeId: card.id, videoBytes: vBytes, highPriority: false, paced: true, pinTierA: false)
             }
         }
     }
@@ -406,12 +414,45 @@ public actor AnimePreloader {
         estimatedDurationMs: Int64 = 0,
         highPriority: Bool = true,
         paced: Bool = false,
-        isWatchNext: Bool = false
+        isWatchNext: Bool = false,
+        pinTierA: Bool = true
     ) async -> PreparedEpisodeWarmup? {
         let allowedCatalog = networkPolicy.allowBackgroundCatalogPreload || (isWatchNext && networkPolicy.allowWatchNextVideoPreload)
         guard !episodeKey.isEmpty, allowedCatalog else { return nil }
         let allowVideo = isWatchNext ? networkPolicy.allowWatchNextVideoPreload : networkPolicy.allowBackgroundVideoPreload
         let effectiveBytes: Int64 = allowVideo ? videoBytes : 0
+
+        let cachedStream = await repository.peekCachedStream(episodeKey: episodeKey)
+        if effectiveBytes > 0,
+           let cached = cachedStream,
+           let primary = chunkBooster.mirrorHealthTracker.rankMirrors(cached.videoSources).first,
+           let window = await chunkBooster.cachedBytesInTargetWindow(
+                episodeKey: episodeKey,
+                fallbackUrl: primary,
+                targetBytes: effectiveBytes,
+                resumePositionMs: resumePositionMs,
+                estimatedDurationMs: estimatedDurationMs
+           ),
+           window.hasPlayableHead,
+           window.cachedBytes >= window.windowBytes {
+            if pinTierA {
+                await chunkBooster.ensureHotWindowPinned(
+                    episodeKey: episodeKey,
+                    cacheKey: window.cacheKey,
+                    resumePositionMs: resumePositionMs,
+                    estimatedDurationMs: estimatedDurationMs,
+                    targetBytes: effectiveBytes
+                )
+            }
+            recordWarmedBytes(episodeKey: episodeKey, bytes: effectiveBytes)
+            warmedEpisodes.insert(episodeKey)
+            return await buildPreparedSnapshotIfWarm(
+                episodeKey: episodeKey,
+                resumePositionMs: resumePositionMs,
+                estimatedDurationMs: estimatedDurationMs
+            )
+        }
+
         let prevWarmedBytes = warmedVideoBytesByEpisode[episodeKey] ?? 0
         let first = warmedEpisodes.insert(episodeKey).inserted
         let needsMoreVideo = effectiveBytes > prevWarmedBytes
@@ -424,7 +465,7 @@ public actor AnimePreloader {
         }
 
         let stream: EpisodeStream
-        if let cached = await repository.peekCachedStream(episodeKey: episodeKey),
+        if let cached = cachedStream,
            !(await repository.isCachedStreamStale(episodeKey: episodeKey)),
            !cached.videoSources.isEmpty {
             stream = cached
@@ -466,7 +507,8 @@ public actor AnimePreloader {
                     bytesToCache: effectiveBytes,
                     resumePositionMs: resumePositionMs,
                     estimatedDurationMs: durMs,
-                    opEndMs: Self.defaultOpEndMs
+                    opEndMs: Self.defaultOpEndMs,
+                    pinTierA: pinTierA
                 ) {
                     self.recordWarmedBytes(episodeKey: episodeKey, bytes: effectiveBytes)
                     let ranked = self.chunkBooster.mirrorHealthTracker.rankMirrors(stream.videoSources)
@@ -547,7 +589,8 @@ public actor AnimePreloader {
         animeId: String,
         videoBytes: Int64,
         highPriority: Bool,
-        paced: Bool = false
+        paced: Bool = false,
+        pinTierA: Bool = true
     ) async {
         guard networkPolicy.allowBackgroundCatalogPreload, !animeId.isEmpty else { return }
         let detail: AnimeDetail?
@@ -569,8 +612,87 @@ public actor AnimePreloader {
             resumePositionMs: target.resumePositionMs,
             estimatedDurationMs: target.durationMs,
             highPriority: highPriority,
-            paced: paced
+            paced: paced,
+            pinTierA: pinTierA
         )
+    }
+
+    private func runBackgroundContinuousBoost(
+        topCw: ContinueWatchingItem,
+        initialWarmup: PreparedEpisodeWarmup?
+    ) async {
+        guard !Task.isCancelled, !isPausedForBackground, networkPolicy.allowBackgroundVideoPreload else { return }
+        let rollCap = networkPolicy.backgroundContinuousBufferBytes
+        guard rollCap > 0 else { return }
+
+        let cwStream: EpisodeStream?
+        if let s = initialWarmup?.stream {
+            cwStream = s
+        } else {
+            cwStream = await repository.peekCachedStream(episodeKey: topCw.targetEpisodeKey)
+        }
+        if let cwStream, !cwStream.videoSources.isEmpty {
+            let durMs = (initialWarmup?.durationMs ?? 0) > 0 ? (initialWarmup?.durationMs ?? 0) : max(topCw.durationMs, Self.defaultEpDurationMs)
+            _ = await chunkBooster.boostSequentialWindow(
+                episodeKey: topCw.targetEpisodeKey,
+                allSources: cwStream.videoSources,
+                maxBytes: rollCap,
+                resumePositionMs: topCw.resumePositionMs,
+                estimatedDurationMs: durMs,
+                pinTierA: true,
+                shouldYield: { [weak self] in
+                    guard let self else { return true }
+                    await self.yieldWhileUserBusy()
+                    return await self.shouldStopBackgroundBoost()
+                }
+            )
+        }
+
+        guard !Task.isCancelled, !isPausedForBackground, networkPolicy.allowWatchNextVideoPreload else { return }
+        let nextRollCap = networkPolicy.backgroundWatchNextContinuousBufferBytes
+        guard nextRollCap > 0, let nextEpKey = cwStream?.nextEpisodeKey, !nextEpKey.isEmpty else { return }
+
+        await yieldWhileUserBusy()
+        if Task.isCancelled || isPausedForBackground { return }
+
+        let nextWarmup = await warmEpisode(
+            episodeKey: nextEpKey,
+            animeId: topCw.animeId,
+            animeTitle: topCw.animeTitle,
+            episodeLabel: cwStream?.nextEpisodeLabel ?? "",
+            videoBytes: networkPolicy.nextEpisodeInitialBytes,
+            resumePositionMs: 0,
+            estimatedDurationMs: Self.defaultEpDurationMs,
+            highPriority: false,
+            isWatchNext: true,
+            pinTierA: true
+        )
+        let nextStream: EpisodeStream?
+        if let s = nextWarmup?.stream {
+            nextStream = s
+        } else {
+            nextStream = await repository.peekCachedStream(episodeKey: nextEpKey)
+        }
+        if let nextStream, !nextStream.videoSources.isEmpty {
+            _ = await chunkBooster.boostSequentialWindow(
+                episodeKey: nextEpKey,
+                allSources: nextStream.videoSources,
+                maxBytes: nextRollCap,
+                resumePositionMs: 0,
+                estimatedDurationMs: max(nextWarmup?.durationMs ?? 0, Self.defaultEpDurationMs),
+                pinTierA: true,
+                shouldYield: { [weak self] in
+                    guard let self else { return true }
+                    await self.yieldWhileUserBusy()
+                    return await self.shouldStopBackgroundBoost(isWatchNext: true)
+                }
+            )
+        }
+    }
+
+    private func shouldStopBackgroundBoost(isWatchNext: Bool = false) -> Bool {
+        if isPausedForBackground { return true }
+        return isWatchNext ? !networkPolicy.allowWatchNextVideoPreload : !networkPolicy.allowBackgroundVideoPreload
     }
 
     private func resolveTargetEpisode(detail: AnimeDetail) async -> (episodeKey: String, episodeLabel: String, resumePositionMs: Int64, durationMs: Int64)? {

@@ -12,6 +12,7 @@ public actor DiskChunkCache {
     private static let headroomRecheckStepBytes: Int64 = 64 * 1024 * 1024
     private static let protectedBudgetRatio: Double = 0.50
     private static let lengthsFilename = "episode_lengths.json"
+    private static let savedKeysFilename = "saved_keys.json"
     private static let v2MarkerFilename = ".cache_v2"
 
     private struct ChunkEntry: Sendable {
@@ -23,15 +24,20 @@ public actor DiskChunkCache {
     }
 
     public let rootDirectory: URL
+    public let savedDirectory: URL?
     public private(set) var maxCacheBytes: Int64
     private var explicitBudget: Int64?
     private var currentLimit: VideoCacheLimit
     private var isWarm = false
     private var totalCachedBytes: Int64 = 0
+    private var totalSavedBytes: Int64 = 0
     private var bytesWrittenSinceHeadroomCheck: Int64 = 0
     private var clearGeneration: UInt64 = 0
     private var chunkFiles: [String: ChunkEntry] = [:]
     private var chunkIdsByKeyHash: [String: Set<String>] = [:]
+    private var savedChunkFiles: [String: ChunkEntry] = [:]
+    private var savedChunkIdsByKeyHash: [String: Set<String>] = [:]
+    private var savedCacheKeys = Set<String>()
     private var protectedChunkIds = Set<String>()
     private var protectedChunkIdsByKeyHash: [String: Set<String>] = [:]
     private var protectedBytes: Int64 = 0
@@ -39,10 +45,12 @@ public actor DiskChunkCache {
 
     public init(
         rootDirectory: URL,
+        savedDirectory: URL? = nil,
         maxCacheBytes: Int64? = nil,
         initialLimit: VideoCacheLimit = .auto
     ) {
         self.rootDirectory = rootDirectory
+        self.savedDirectory = savedDirectory
         self.explicitBudget = maxCacheBytes
         self.currentLimit = initialLimit
         self.maxCacheBytes = maxCacheBytes ?? (2 * 1024 * 1024 * 1024)
@@ -70,6 +78,17 @@ public actor DiskChunkCache {
             )
         }
         self.episodeLengths = Self.loadEpisodeLengths(in: directory)
+        if var savedDir = savedDirectory {
+            try? FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
+            var savedValues = URLResourceValues()
+            savedValues.isExcludedFromBackup = true
+            try? savedDir.setResourceValues(savedValues)
+            self.savedCacheKeys = Self.loadSavedKeys(in: savedDir)
+            let savedScanned = Self.scanExistingChunks(in: savedDir)
+            self.savedChunkFiles = savedScanned.entries
+            self.savedChunkIdsByKeyHash = savedScanned.idsByHash
+            self.totalSavedBytes = savedScanned.totalBytes
+        }
         isWarm = true
 
         if totalCachedBytes > maxCacheBytes {
@@ -355,27 +374,128 @@ public actor DiskChunkCache {
         return protectedBytes
     }
 
+    public func savedSizeBytes() -> Int64 {
+        warmUp()
+        return totalSavedBytes
+    }
+
+    public func isEpisodeSaved(cacheKey: String) -> Bool {
+        warmUp()
+        return savedCacheKeys.contains(cacheKey)
+    }
+
+    /// Promotes an episode's chunks to `savedDirectory` (`Application Support/saved_video`, excluded from
+    /// iCloud backup) so it survives OS cache purges and is tracked separately from the LRU `video_cache` budget.
+    public func pinSavedEpisode(cacheKey: String) async {
+        guard !cacheKey.isEmpty else { return }
+        warmUp()
+        let inserted = savedCacheKeys.insert(cacheKey).inserted
+        guard let savedDir = savedDirectory else {
+            let hash = Self.fnv1a64Hex(cacheKey)
+            let offsets = (chunkIdsByKeyHash[hash] ?? []).compactMap { chunkFiles[$0]?.offset }
+            if !offsets.isEmpty {
+                markHotWindow(cacheKey: cacheKey, offsets: offsets)
+            }
+            return
+        }
+        if inserted {
+            let keysSnapshot = savedCacheKeys
+            await Self.runDiskIO(priority: .utility) {
+                Self.saveSavedKeys(keysSnapshot, in: savedDir)
+            }
+        }
+        let hash = Self.fnv1a64Hex(cacheKey)
+        guard let existingIds = chunkIdsByKeyHash[hash], !existingIds.isEmpty else { return }
+        var moves: [(id: String, src: URL, dst: URL, entry: ChunkEntry)] = []
+        for id in existingIds {
+            if let entry = chunkFiles[id] {
+                let dst = savedDir.appendingPathComponent(entry.url.lastPathComponent)
+                moves.append((id: id, src: entry.url, dst: dst, entry: entry))
+            }
+        }
+        guard !moves.isEmpty else { return }
+        let movesSnapshot = moves
+        let movedIds = await Self.runDiskIO(priority: .utility) { () -> [String] in
+            let fm = FileManager.default
+            var ok: [String] = []
+            for item in movesSnapshot {
+                if fm.fileExists(atPath: item.dst.path) {
+                    try? fm.removeItem(at: item.src)
+                    ok.append(item.id)
+                } else if (try? fm.moveItem(at: item.src, to: item.dst)) != nil {
+                    ok.append(item.id)
+                }
+            }
+            return ok
+        }
+        let movedSet = Set(movedIds)
+        for item in movesSnapshot where movedSet.contains(item.id) {
+            if let current = chunkFiles[item.id] {
+                removeEntryLocked(id: item.id, entry: current)
+                let savedEntry = ChunkEntry(
+                    url: item.dst,
+                    size: current.size,
+                    touchedAt: current.touchedAt,
+                    cacheKeyHash: current.cacheKeyHash,
+                    offset: current.offset
+                )
+                savedChunkFiles[item.id] = savedEntry
+                savedChunkIdsByKeyHash[hash, default: []].insert(item.id)
+                totalSavedBytes += current.size
+            }
+        }
+    }
+
+    public func unpinSavedEpisode(cacheKey: String) async {
+        guard !cacheKey.isEmpty else { return }
+        warmUp()
+        guard savedCacheKeys.remove(cacheKey) != nil else { return }
+        guard let savedDir = savedDirectory else {
+            unpinKey(cacheKey: cacheKey)
+            return
+        }
+        let keysSnapshot = savedCacheKeys
+        await Self.runDiskIO(priority: .utility) {
+            Self.saveSavedKeys(keysSnapshot, in: savedDir)
+        }
+        let hash = Self.fnv1a64Hex(cacheKey)
+        guard let savedIds = savedChunkIdsByKeyHash.removeValue(forKey: hash), !savedIds.isEmpty else { return }
+        var urlsToRemove: [URL] = []
+        for id in savedIds {
+            if let entry = savedChunkFiles.removeValue(forKey: id) {
+                totalSavedBytes = max(0, totalSavedBytes - entry.size)
+                urlsToRemove.append(entry.url)
+            }
+        }
+        if !urlsToRemove.isEmpty {
+            await Self.removeFilesOffActor(urlsToRemove)
+        }
+    }
+
     // MARK: - Chunk Read / Write (Off-Actor Disk I/O)
 
     public func hasChunk(cacheKey: String, chunkOffset: Int64) -> Bool {
         warmUp()
         let id = chunkId(cacheKey: cacheKey, chunkOffset: chunkOffset)
-        return chunkFiles[id] != nil
+        return chunkFiles[id] != nil || savedChunkFiles[id] != nil
     }
 
     public func missingChunkOffsets(cacheKey: String, offsets: [Int64]) -> [Int64] {
         warmUp()
         let hash = Self.fnv1a64Hex(cacheKey)
-        let existing = chunkIdsByKeyHash[hash]
-        if existing == nil || existing?.isEmpty == true {
+        let existingCache = chunkIdsByKeyHash[hash]
+        let existingSaved = savedChunkIdsByKeyHash[hash]
+        if (existingCache == nil || existingCache?.isEmpty == true) &&
+            (existingSaved == nil || existingSaved?.isEmpty == true) {
             return offsets
         }
-        let existingSet = existing!
         var missing: [Int64] = []
         missing.reserveCapacity(min(offsets.count, 32))
         for offset in offsets {
             let id = "\(hash)_\(offset)"
-            if !existingSet.contains(id) {
+            let inCache = existingCache?.contains(id) == true
+            let inSaved = existingSaved?.contains(id) == true
+            if !inCache && !inSaved {
                 missing.append(offset)
             }
         }
@@ -385,20 +505,35 @@ public actor DiskChunkCache {
     public func readChunk(cacheKey: String, chunkOffset: Int64) async -> Data? {
         warmUp()
         let id = chunkId(cacheKey: cacheKey, chunkOffset: chunkOffset)
-        guard let entry = chunkFiles[id] else { return nil }
+        let entry: ChunkEntry
+        let isSaved: Bool
+        if let cached = chunkFiles[id] {
+            entry = cached
+            isSaved = false
+        } else if let saved = savedChunkFiles[id] {
+            entry = saved
+            isSaved = true
+        } else {
+            return nil
+        }
         let fileURL = entry.url
         let data = await Self.runDiskIO(priority: .userInitiated) {
             try? Data(contentsOf: fileURL)
         }
         guard let data else {
-            if let current = chunkFiles[id], current.url == fileURL {
+            if !isSaved, let current = chunkFiles[id], current.url == fileURL {
                 removeEntryLocked(id: id, entry: current)
+            } else if isSaved, let current = savedChunkFiles[id], current.url == fileURL {
+                removeSavedEntryLocked(id: id, entry: current)
             }
             return nil
         }
-        if var current = chunkFiles[id] {
+        if !isSaved, var current = chunkFiles[id] {
             current.touchedAt = Date().timeIntervalSince1970
             chunkFiles[id] = current
+        } else if isSaved, var current = savedChunkFiles[id] {
+            current.touchedAt = Date().timeIntervalSince1970
+            savedChunkFiles[id] = current
         }
         return data
     }
@@ -433,7 +568,7 @@ public actor DiskChunkCache {
         var sum: Int64 = 0
         while cursor < end {
             let id = "\(hash)_\(cursor)"
-            if let entry = chunkFiles[id] {
+            if let entry = chunkFiles[id] ?? savedChunkFiles[id] {
                 let overlapStart = max(startOffset, cursor)
                 let overlapEnd = min(end, cursor + entry.size)
                 if overlapEnd > overlapStart {
@@ -451,9 +586,11 @@ public actor DiskChunkCache {
         let gen = clearGeneration
         let hash = Self.fnv1a64Hex(cacheKey)
         let id = "\(hash)_\(chunkOffset)"
+        let writeToSaved = savedCacheKeys.contains(cacheKey) && savedDirectory != nil
+        let targetDir = writeToSaved ? savedDirectory! : rootDirectory
         // Each write gets its own path. Eviction and clearAll remove files off-actor, so
         // reusing a chunk's old path could let an older deletion remove a newer write.
-        let fileURL = rootDirectory.appendingPathComponent("\(id)_\(UUID().uuidString).chk")
+        let fileURL = targetDir.appendingPathComponent("\(id)_\(UUID().uuidString).chk")
 
         let wrote = await Self.runDiskIO(priority: .utility) { () -> Bool in
             do {
@@ -465,12 +602,40 @@ public actor DiskChunkCache {
         }
         guard wrote else { return }
 
-        guard gen == clearGeneration else {
+        guard writeToSaved || gen == clearGeneration else {
             await Self.removeFilesOffActor([fileURL])
             return
         }
 
         let newSize = Int64(data.count)
+        if writeToSaved {
+            var supersededURL: URL?
+            if let existing = savedChunkFiles[id] {
+                totalSavedBytes = max(0, totalSavedBytes - existing.size)
+                supersededURL = existing.url
+            }
+            if let oldCached = chunkFiles[id] {
+                removeEntryLocked(id: id, entry: oldCached)
+                if supersededURL == nil {
+                    supersededURL = oldCached.url
+                } else {
+                    await Self.removeFilesOffActor([oldCached.url])
+                }
+            }
+            savedChunkFiles[id] = ChunkEntry(
+                url: fileURL,
+                size: newSize,
+                touchedAt: Date().timeIntervalSince1970,
+                cacheKeyHash: hash,
+                offset: chunkOffset
+            )
+            savedChunkIdsByKeyHash[hash, default: []].insert(id)
+            totalSavedBytes += newSize
+            if let supersededURL {
+                await Self.removeFilesOffActor([supersededURL])
+            }
+            return
+        }
         let isPinned = protectedChunkIds.contains(id)
         var supersededURL: URL?
         if let existing = chunkFiles[id] {
@@ -532,6 +697,19 @@ public actor DiskChunkCache {
         protectedBytes = 0
         bytesWrittenSinceHeadroomCheck = 0
         await Self.removeFilesOffActor(urlsToRemove)
+    }
+
+    private func removeSavedEntryLocked(id: String, entry: ChunkEntry) {
+        savedChunkFiles.removeValue(forKey: id)
+        if var set = savedChunkIdsByKeyHash[entry.cacheKeyHash] {
+            set.remove(id)
+            if set.isEmpty {
+                savedChunkIdsByKeyHash.removeValue(forKey: entry.cacheKeyHash)
+            } else {
+                savedChunkIdsByKeyHash[entry.cacheKeyHash] = set
+            }
+        }
+        totalSavedBytes = max(0, totalSavedBytes - entry.size)
     }
 
     private func removeEntryLocked(id: String, entry: ChunkEntry) {
@@ -657,6 +835,22 @@ public actor DiskChunkCache {
     private nonisolated static func saveEpisodeLengths(_ map: [String: Int64], in dir: URL) {
         let file = dir.appendingPathComponent(lengthsFilename)
         if let data = try? JSONEncoder().encode(map) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    private nonisolated static func loadSavedKeys(in dir: URL) -> Set<String> {
+        let file = dir.appendingPathComponent(savedKeysFilename)
+        guard let data = try? Data(contentsOf: file),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(arr)
+    }
+
+    private nonisolated static func saveSavedKeys(_ keys: Set<String>, in dir: URL) {
+        let file = dir.appendingPathComponent(savedKeysFilename)
+        if let data = try? JSONEncoder().encode(Array(keys)) {
             try? data.write(to: file, options: .atomic)
         }
     }

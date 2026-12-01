@@ -72,8 +72,10 @@ public final class AppContainer {
 
     public lazy var diskChunkCache: DiskChunkCache = {
         let videoDir = cachesDir.appendingPathComponent("video_cache", isDirectory: true)
+        let savedDir = appSupportDir.appendingPathComponent("saved_video", isDirectory: true)
         return DiskChunkCache(
             rootDirectory: videoDir,
+            savedDirectory: savedDir,
             initialLimit: settingsStore.currentVideoCacheLimitNonisolated()
         )
     }()
@@ -247,15 +249,18 @@ public final class AppContainer {
             let recentIndices = await repository.loadRecentVideoIndices(limit: 128)
             await booster.hydrateVideoIndices(recentIndices)
 
+            _ = await policy.awaitInitialPath(timeoutSeconds: 1.5)
+
             let (diskFeed, continueItems) = await repository.warmUpFromDisk()
-            let effectiveFeed: HomeFeed?
             if let diskFeed {
-                effectiveFeed = diskFeed
-            } else {
-                effectiveFeed = try? await repository.getHomeFeed(forceRefresh: false).feed
+                await preloader.preloadHomeEcosystem(feed: diskFeed, continueItems: continueItems)
             }
-            if let effectiveFeed {
-                await preloader.preloadHomeEcosystem(feed: effectiveFeed, continueItems: continueItems)
+            if let freshResult = try? await repository.getHomeFeed(forceRefresh: false) {
+                let latestContinue = await repository.warmUpFromDisk().continueItems
+                await preloader.preloadHomeEcosystem(
+                    feed: freshResult.feed,
+                    continueItems: latestContinue.isEmpty ? continueItems : latestContinue
+                )
             }
 
             _ = await proxyWarmup
@@ -330,8 +335,9 @@ public final class AppContainer {
         public let imageBytes: Int64
         public let videoBytes: Int64
         public let videoMaxBytes: Int64
+        public let savedVideoBytes: Int64
 
-        public var totalBytes: Int64 { webBytes + imageBytes + videoBytes }
+        public var totalBytes: Int64 { webBytes + imageBytes + videoBytes + savedVideoBytes }
     }
 
     public func loadCacheSummary() async -> CacheStorageSummary {
@@ -339,13 +345,15 @@ public final class AppContainer {
         async let img = imageCacheManager.diskSizeBytes()
         async let vid = diskChunkCache.totalSizeBytes()
         async let vidMax = diskChunkCache.currentMaxCacheBytes()
-        let (w, i, v, m) = await (web, img, vid, vidMax)
+        async let savedVid = diskChunkCache.savedSizeBytes()
+        let (w, i, v, m, s) = await (web, img, vid, vidMax, savedVid)
         return CacheStorageSummary(
             webPages: w.pages,
             webBytes: w.bytes,
             imageBytes: i,
             videoBytes: v,
-            videoMaxBytes: m
+            videoMaxBytes: m,
+            savedVideoBytes: s
         )
     }
 }

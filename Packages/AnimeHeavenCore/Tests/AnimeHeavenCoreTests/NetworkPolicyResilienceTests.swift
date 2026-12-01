@@ -272,4 +272,37 @@ struct NetworkPolicyResilienceTests {
         #expect(!AnimeHeavenClient.isTransientError(AnimeHeavenClientError.httpError(statusCode: 404, url: "https://animeheaven.me")))
         #expect(!AnimeHeavenClient.isTransientError(AnimeHeavenClientError.invalidURL("bad")))
     }
+
+    @Test func allowLargeCellularBufferEnablesStartupBufferingBudgetsAndAwaitInitialPath() async {
+        final class ToggleBox: @unchecked Sendable { var allow = false }
+        let box = ToggleBox()
+        let policy = NetworkPolicy(
+            preloadModeProvider: { .aggressive },
+            allowLargeCellularBufferProvider: { box.allow },
+            startMonitor: false
+        )
+        let initial = await policy.awaitInitialPath(timeoutSeconds: 0.2)
+        #expect(initial.isConnected)
+
+        policy.applyPathUpdate(
+            isSatisfied: true,
+            requiresConnection: false,
+            isExpensive: true,
+            isConstrained: false,
+            interfaces: [RawNetworkInterface(name: "pdp_ip0", typeLabel: "cell", kind: .cellular)]
+        )
+        #expect(!policy.allowBackgroundVideoPreload)
+        #expect(policy.continueVideoBytes(index: 0) == 0)
+        #expect(policy.bannerVideoBytes(index: 0) == 0)
+        #expect(policy.bookmarkVideoBytes == 0)
+        #expect(policy.homeShowVideoBytes == 0)
+
+        box.allow = true
+        #expect(policy.allowBackgroundVideoPreload)
+        #expect(policy.continueVideoBytes(index: 0) == 8 * 1024 * 1024)
+        #expect(policy.bannerVideoBytes(index: 0) == 6 * 1024 * 1024)
+        #expect(policy.bookmarkVideoBytes == 4608 * 1024)
+        #expect(policy.homeShowVideoBytes == 4 * 1024 * 1024)
+        #expect(policy.backgroundContinuousBufferBytes == 128 * 1024 * 1024)
+    }
 }

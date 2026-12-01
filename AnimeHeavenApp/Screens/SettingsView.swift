@@ -161,6 +161,9 @@ struct SettingsView: View {
                             "Video Chunk Cache",
                             value: "\(formatBytes(summary.videoBytes)) / \(formatBytes(summary.videoMaxBytes))"
                         )
+                        if summary.savedVideoBytes > 0 {
+                            LabeledContent("Saved Video", value: formatBytes(summary.savedVideoBytes))
+                        }
                         LabeledContent("Total", value: formatBytes(summary.totalBytes))
                     } else {
                         ProgressView()

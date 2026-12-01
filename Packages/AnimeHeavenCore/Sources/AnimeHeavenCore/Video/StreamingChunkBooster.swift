@@ -699,7 +699,8 @@ public actor StreamingChunkBooster {
         bytesToCache: Int64 = defaultPreloadBytes,
         resumePositionMs: Int64 = 0,
         estimatedDurationMs: Int64 = 24 * 60_000,
-        opEndMs: Int64 = 85_000
+        opEndMs: Int64 = 85_000,
+        pinTierA: Bool = true
     ) {
         guard !episodeKey.isEmpty, !allSources.isEmpty, bytesToCache > 0 else { return }
         if preloadTasks[episodeKey] != nil { return }
@@ -712,7 +713,8 @@ public actor StreamingChunkBooster {
                 bytesToCache: bytesToCache,
                 resumePositionMs: resumePositionMs,
                 estimatedDurationMs: estimatedDurationMs,
-                opEndMs: opEndMs
+                opEndMs: opEndMs,
+                pinTierA: pinTierA
             )
             await self.clearPreloadHandle(episodeKey)
         }
@@ -727,7 +729,8 @@ public actor StreamingChunkBooster {
         bytesToCache: Int64 = defaultPreloadBytes,
         resumePositionMs: Int64 = 0,
         estimatedDurationMs: Int64 = 24 * 60_000,
-        opEndMs: Int64 = 85_000
+        opEndMs: Int64 = 85_000,
+        pinTierA: Bool = true
     ) async -> String? {
         guard !episodeKey.isEmpty, !allSources.isEmpty, bytesToCache > 0 else { return nil }
         if let existing = preloadTasks[episodeKey] {
@@ -741,7 +744,8 @@ public actor StreamingChunkBooster {
                 bytesToCache: bytesToCache,
                 resumePositionMs: resumePositionMs,
                 estimatedDurationMs: estimatedDurationMs,
-                opEndMs: opEndMs
+                opEndMs: opEndMs,
+                pinTierA: pinTierA
             )
             await self.clearPreloadHandle(episodeKey)
             return key
@@ -750,13 +754,199 @@ public actor StreamingChunkBooster {
         return await task.value
     }
 
+    /// Checks on-disk cached bytes in the target resume/head window without performing network I/O.
+    public func cachedBytesInTargetWindow(
+        episodeKey: String,
+        fallbackUrl: String,
+        targetBytes: Int64,
+        resumePositionMs: Int64 = 0,
+        estimatedDurationMs: Int64 = 24 * 60_000
+    ) async -> (cacheKey: String, cachedBytes: Int64, windowBytes: Int64, hasPlayableHead: Bool)? {
+        let totalLength = await resolveKnownContentLength(episodeKey: episodeKey, url: fallbackUrl)
+        guard totalLength >= MirrorHealthTracker.minValidVideoBytes, targetBytes > 0 else { return nil }
+        let cacheKey = DiskChunkCache.buildEpisodeCacheKey(
+            episodeKey: episodeKey,
+            contentLength: totalLength,
+            fallbackUrl: fallbackUrl
+        )
+        let idx = videoIndexByEpisode.get(episodeKey)
+        let effectiveDur = (idx?.durationMs ?? 0) > 0 ? (idx?.durationMs ?? 0) : estimatedDurationMs
+        let targetStart: Int64
+        if resumePositionMs > 10_000 && effectiveDur > 0 {
+            targetStart = DiskChunkCache.alignChunkStart(
+                DiskChunkCache.resolveByteOffset(
+                    videoIndex: idx,
+                    positionMs: resumePositionMs,
+                    durationMs: effectiveDur,
+                    totalLength: totalLength
+                )
+            )
+        } else {
+            targetStart = 0
+        }
+        let windowLen = min(targetBytes, max(0, totalLength - targetStart))
+        guard windowLen > 0 else { return nil }
+        let cached = await diskCache.cachedBytesInWindow(
+            cacheKey: cacheKey,
+            startOffset: targetStart,
+            windowBytes: windowLen,
+            totalLength: totalLength
+        )
+        let playable = await hasPlayableHotWindow(
+            episodeKey: episodeKey,
+            cacheKey: cacheKey,
+            resumePositionMs: resumePositionMs,
+            estimatedDurationMs: effectiveDur
+        )
+        return (cacheKey: cacheKey, cachedBytes: cached, windowBytes: windowLen, hasPlayableHead: playable)
+    }
+
+    /// Ensures chunk 0, `moov` atom chunks, and the active resume window are marked Tier A.
+    public func ensureHotWindowPinned(
+        episodeKey: String,
+        cacheKey: String,
+        resumePositionMs: Int64 = 0,
+        estimatedDurationMs: Int64 = 24 * 60_000,
+        targetBytes: Int64 = defaultPreloadBytes
+    ) async {
+        let totalLength = await resolveKnownContentLength(episodeKey: episodeKey)
+        guard totalLength >= MirrorHealthTracker.minValidVideoBytes else { return }
+        let idx = videoIndexByEpisode.get(episodeKey)
+        let effectiveDur = (idx?.durationMs ?? 0) > 0 ? (idx?.durationMs ?? 0) : estimatedDurationMs
+        var offsets = DiskChunkCache.buildInitialWindowChunks(
+            totalLength: totalLength,
+            targetBytes: targetBytes,
+            resumePositionMs: resumePositionMs,
+            estimatedDurationMs: effectiveDur,
+            opEndMs: 85_000,
+            videoIndex: idx
+        )
+        if let idx, idx.moovOffset >= 0, idx.moovSize > 0 {
+            var c = DiskChunkCache.alignChunkStart(idx.moovOffset)
+            let end = min(totalLength, idx.moovOffset + idx.moovSize)
+            while c < end {
+                offsets.append(c)
+                c += DiskChunkCache.chunkSizeBytes
+            }
+        }
+        if !offsets.isEmpty {
+            await diskCache.markHotWindow(cacheKey: cacheKey, offsets: offsets)
+        }
+    }
+
+    /// Low-priority sequential rolling buffer from the resume frontier up to `maxBytes`.
+    /// Yields to user work via `shouldYield` and stops if an active playback session starts.
+    @discardableResult
+    public func boostSequentialWindow(
+        episodeKey: String,
+        allSources: [String],
+        maxBytes: Int64,
+        resumePositionMs: Int64 = 0,
+        estimatedDurationMs: Int64 = 24 * 60_000,
+        pinTierA: Bool = true,
+        shouldYield: @Sendable () async -> Bool = { false }
+    ) async -> Int64 {
+        guard !episodeKey.isEmpty, !allSources.isEmpty, maxBytes > 0 else { return 0 }
+        guard activeSession == nil, !isPausedForBackground else { return 0 }
+
+        var totalLength = await resolveTotalLength(urls: allSources, episodeKey: episodeKey)
+        if totalLength < MirrorHealthTracker.minValidVideoBytes {
+            await probeMirrorsForPlayback(urls: allSources, maxWaitMs: 900)
+            totalLength = await resolveTotalLength(urls: allSources, episodeKey: episodeKey)
+        }
+        guard totalLength >= MirrorHealthTracker.minValidVideoBytes else { return 0 }
+        let ranked = mirrorHealthTracker.rankMirrors(allSources)
+        guard let primaryUrl = ranked.first else { return 0 }
+
+        await diskCache.recordEpisodeLength(episodeKey: episodeKey, contentLength: totalLength)
+        let cacheKey = DiskChunkCache.buildEpisodeCacheKey(
+            episodeKey: episodeKey,
+            contentLength: totalLength,
+            fallbackUrl: primaryUrl
+        )
+        let session = StreamSessionDescriptor(
+            sessionId: "roll-\(episodeKey)",
+            cacheKey: cacheKey,
+            episodeKey: episodeKey,
+            mirrors: ranked,
+            totalLength: totalLength
+        )
+
+        let idx = videoIndexByEpisode.get(episodeKey)
+        let effectiveDur = (idx?.durationMs ?? 0) > 0 ? (idx?.durationMs ?? 0) : estimatedDurationMs
+        let startOffset: Int64
+        if resumePositionMs > 10_000 && effectiveDur > 0 {
+            startOffset = DiskChunkCache.alignChunkStart(
+                DiskChunkCache.resolveByteOffset(
+                    videoIndex: idx,
+                    positionMs: resumePositionMs,
+                    durationMs: effectiveDur,
+                    totalLength: totalLength
+                )
+            )
+        } else {
+            startOffset = 0
+        }
+
+        let windowEnd = min(totalLength, startOffset + maxBytes)
+        var allOffsets: [Int64] = []
+        var cursor = startOffset
+        while cursor < windowEnd {
+            allOffsets.append(cursor)
+            cursor += DiskChunkCache.chunkSizeBytes
+        }
+        guard !allOffsets.isEmpty else { return 0 }
+
+        if pinTierA {
+            let pinCap = networkPolicy?.activeStreamingPinAheadBytes ?? (128 * 1024 * 1024)
+            let pinCount = max(1, Int((pinCap + DiskChunkCache.chunkSizeBytes - 1) / DiskChunkCache.chunkSizeBytes))
+            await diskCache.markHotWindow(cacheKey: cacheKey, offsets: [0] + Array(allOffsets.prefix(pinCount)))
+        }
+
+        let missing = await diskCache.missingChunkOffsets(cacheKey: cacheKey, offsets: allOffsets)
+        var idxCursor = 0
+        let batchSize = 2
+        while idxCursor < missing.count {
+            if Task.isCancelled || isPausedForBackground || activeSession != nil { break }
+            if let policy = networkPolicy, policy.isInHandoffOrOffline {
+                let connected = await policy.awaitConnected(timeoutSeconds: 10.0)
+                if !connected || Task.isCancelled { break }
+            }
+            if await shouldYield() { break }
+
+            let endIdx = min(missing.count, idxCursor + batchSize)
+            let batch = Array(missing[idxCursor..<endIdx])
+            idxCursor = endIdx
+
+            let anySuccess = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+                for offset in batch {
+                    group.addTask {
+                        await self.getOrFetchChunk(session: session, chunkOffset: offset) != nil
+                    }
+                }
+                var ok = false
+                for await res in group { ok = ok || res }
+                return ok
+            }
+            if !anySuccess { break }
+        }
+
+        return await diskCache.cachedBytesInWindow(
+            cacheKey: cacheKey,
+            startOffset: startOffset,
+            windowBytes: windowEnd - startOffset,
+            totalLength: totalLength
+        )
+    }
+
     private func runPreloadVideoHead(
         episodeKey: String,
         allSources: [String],
         bytesToCache: Int64,
         resumePositionMs: Int64,
         estimatedDurationMs: Int64,
-        opEndMs: Int64
+        opEndMs: Int64,
+        pinTierA: Bool = true
     ) async -> String? {
         var totalLength = await resolveTotalLength(urls: allSources, episodeKey: episodeKey)
         if totalLength < MirrorHealthTracker.minValidVideoBytes {
@@ -783,7 +973,9 @@ public actor StreamingChunkBooster {
 
         // Step 1: Fetch chunk 0 & locate MP4 moov atom (head or multi-chunk tail)
         let chunk0 = await getOrFetchChunk(session: session, chunkOffset: 0)
-        await diskCache.markHotWindow(cacheKey: cacheKey, offsets: [0])
+        if pinTierA {
+            await diskCache.markHotWindow(cacheKey: cacheKey, offsets: [0])
+        }
         if Task.isCancelled { return nil }
 
         var resolvedIndex = videoIndexByEpisode.get(episodeKey)
@@ -806,7 +998,9 @@ public actor StreamingChunkBooster {
         }
 
         if !moovOffsets.isEmpty {
-            await diskCache.markHotWindow(cacheKey: cacheKey, offsets: moovOffsets)
+            if pinTierA {
+                await diskCache.markHotWindow(cacheKey: cacheKey, offsets: moovOffsets)
+            }
             await fetchOffsetsParallel(session: session, offsets: moovOffsets, maxConcurrency: 3)
         }
 
@@ -845,7 +1039,9 @@ public actor StreamingChunkBooster {
             opEndMs: opEndMs,
             videoIndex: resolvedIndex
         )
-        await diskCache.markHotWindow(cacheKey: cacheKey, offsets: chunks)
+        if pinTierA {
+            await diskCache.markHotWindow(cacheKey: cacheKey, offsets: chunks)
+        }
         await fetchOffsetsParallel(session: session, offsets: chunks, maxConcurrency: 4)
 
         let ready = await hasPlayableHotWindow(
